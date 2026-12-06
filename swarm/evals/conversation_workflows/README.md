@@ -2,6 +2,8 @@
 
 This benchmark measures whether a model completes a business workflow after the user changes the request. It uses a simulated AMOS connection, a separate simulated Nuvola connection, and a workspace document reader. A second tier asks the model to write a reusable procedure, then runs that procedure through the Organism's existing interpreter.
 
+The [December 5 Qwen4 study on one RTX 5090](QWEN4-RTX5090-2026-12-05.md) compares 27B and 35B, low and high thinking, one to three passes, and separate planners. It reports verified outcomes, elapsed time and machine-readable scores.
+
 The [delegation comparison](DELEGATION-2026-11-21.md) tests a larger output budget and optional Inkling specialists on all 18 workflow cases.
 
 The [Windows model baseline](BASELINE-2026-11-21.md) runs all nine workflows alongside the Organism business-memory and procedure-acquisition benchmarks.
