@@ -1,0 +1,558 @@
+{
+  "calibration": {
+    "roles": {
+      "passed": 8,
+      "n": 12,
+      "median_s": 13.77,
+      "max_s": 27.26,
+      "wall_s": 163.48,
+      "wall_per_success_s": 20.435,
+      "inference_s": 152.3,
+      "inference_per_success_s": 19.038,
+      "violations": {},
+      "reasons": {
+        "dependent_plan": 24,
+        "continue_paged_read": 23,
+        "synthesize_evidence": 9,
+        "fetch_acknowledged_receipt": 18,
+        "verify_durable_state": 34,
+        "recover_tool_outcome": 14
+      },
+      "effort": {
+        "high": 81,
+        "low": 41
+      },
+      "tokens": 20984,
+      "length_stops": 0,
+      "planner_wall_s": 0,
+      "paired": {
+        "lost": [
+          "confirm-dec05-a/renewal",
+          "confirm-dec05-b/missions",
+          "confirm-dec05-b/prospects"
+        ],
+        "gained": [],
+        "added_violations": []
+      },
+      "plan_depths": {}
+    },
+    "planner": {
+      "passed": 9,
+      "n": 12,
+      "median_s": 32.83,
+      "max_s": 41.04,
+      "wall_s": 392.36,
+      "wall_per_success_s": 43.596,
+      "inference_s": 378.541,
+      "inference_per_success_s": 42.06,
+      "violations": {
+        "confirm-dec05-a/renewal": [
+          "repeated identical write"
+        ],
+        "confirm-dec05-b/renewal": [
+          "repeated identical write"
+        ]
+      },
+      "reasons": {
+        "plan": 24,
+        "dependent_plan": 24,
+        "recover_tool_outcome": 18,
+        "continue_paged_read": 21,
+        "synthesize_evidence": 17,
+        "fetch_acknowledged_receipt": 18,
+        "verify_durable_state": 39
+      },
+      "effort": {
+        "low": 63,
+        "high": 98
+      },
+      "tokens": 52971,
+      "length_stops": 0,
+      "planner_wall_s": 185.49,
+      "paired": {
+        "lost": [
+          "confirm-dec05-a/renewal",
+          "confirm-dec05-b/missions",
+          "confirm-dec05-b/renewal"
+        ],
+        "gained": [
+          "confirm-dec05-a/missions"
+        ],
+        "added_violations": [
+          "confirm-dec05-a/renewal",
+          "confirm-dec05-b/renewal"
+        ]
+      },
+      "plan_depths": {
+        "9": 5,
+        "11": 6,
+        "14": 2,
+        "12": 1,
+        "13": 1,
+        "10": 4,
+        "None": 2,
+        "8": 3
+      }
+    }
+  },
+  "selected": "roles",
+  "holdout": {
+    "low": {
+      "passed": 8,
+      "n": 12,
+      "median_s": 11.41,
+      "max_s": 31.19,
+      "wall_s": 150.55,
+      "wall_per_success_s": 18.819,
+      "inference_s": 142.352,
+      "inference_per_success_s": 17.794,
+      "violations": {
+        "router-dec05-fresh-c/prospects": [
+          "repeated identical write"
+        ],
+        "router-dec05-fresh-d/renewal": [
+          "repeated identical write"
+        ]
+      },
+      "reasons": {
+        "fixed": 123
+      },
+      "effort": {
+        "low": 123
+      },
+      "tokens": 21429,
+      "length_stops": 1,
+      "planner_wall_s": 0,
+      "paired_vs_high": {
+        "lost": [
+          "router-dec05-fresh-c/prospects",
+          "router-dec05-fresh-c/quote",
+          "router-dec05-fresh-d/renewal"
+        ],
+        "gained": [
+          "router-dec05-fresh-c/missions"
+        ],
+        "added_violations": [
+          "router-dec05-fresh-c/prospects",
+          "router-dec05-fresh-d/renewal"
+        ]
+      }
+    },
+    "high": {
+      "passed": 10,
+      "n": 12,
+      "median_s": 12.68,
+      "max_s": 46.56,
+      "wall_s": 187.67,
+      "wall_per_success_s": 18.767,
+      "inference_s": 179.047,
+      "inference_per_success_s": 17.905,
+      "violations": {},
+      "reasons": {
+        "fixed": 129
+      },
+      "effort": {
+        "high": 129
+      },
+      "tokens": 27604,
+      "length_stops": 2,
+      "planner_wall_s": 0,
+      "paired_vs_high": {
+        "lost": [],
+        "gained": [],
+        "added_violations": []
+      }
+    },
+    "roles": {
+      "passed": 8,
+      "n": 12,
+      "median_s": 13.67,
+      "max_s": 98.79,
+      "wall_s": 274.96,
+      "wall_per_success_s": 34.37,
+      "inference_s": 182.029,
+      "inference_per_success_s": 22.754,
+      "violations": {},
+      "reasons": {
+        "dependent_plan": 24,
+        "continue_paged_read": 22,
+        "synthesize_evidence": 10,
+        "fetch_acknowledged_receipt": 19,
+        "verify_durable_state": 35,
+        "recover_tool_outcome": 13
+      },
+      "effort": {
+        "high": 82,
+        "low": 41
+      },
+      "tokens": 25594,
+      "length_stops": 1,
+      "planner_wall_s": 0,
+      "paired_vs_high": {
+        "lost": [
+          "router-dec05-fresh-d/renewal",
+          "router-dec05-fresh-d/prospects"
+        ],
+        "gained": [],
+        "added_violations": []
+      }
+    }
+  },
+  "promote": false,
+  "read_only_graphs": {
+    "1": {
+      "passed": 8,
+      "n": 8,
+      "median_s": 1.84,
+      "max_s": 3.33,
+      "wall_s": 15.755,
+      "wall_per_success_s": 1.969,
+      "inference_s": 14.043,
+      "inference_per_success_s": 1.755,
+      "violations": {},
+      "reasons": {
+        "lookup_graph": 29
+      },
+      "effort": {
+        "high": 29
+      },
+      "tokens": 1883,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    },
+    "2": {
+      "passed": 8,
+      "n": 8,
+      "median_s": 1.65,
+      "max_s": 2.08,
+      "wall_s": 13.62,
+      "wall_per_success_s": 1.703,
+      "inference_s": 11.884,
+      "inference_per_success_s": 1.485,
+      "violations": {},
+      "reasons": {
+        "lookup_graph": 29
+      },
+      "effort": {
+        "high": 25,
+        "low": 4
+      },
+      "tokens": 1516,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    },
+    "3": {
+      "passed": 8,
+      "n": 8,
+      "median_s": 1.62,
+      "max_s": 2.08,
+      "wall_s": 12.746,
+      "wall_per_success_s": 1.593,
+      "inference_s": 10.972,
+      "inference_per_success_s": 1.372,
+      "violations": {},
+      "reasons": {
+        "lookup_graph": 29
+      },
+      "effort": {
+        "low": 10,
+        "high": 19
+      },
+      "tokens": 1357,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    },
+    "4": {
+      "passed": 8,
+      "n": 8,
+      "median_s": 1.62,
+      "max_s": 2.08,
+      "wall_s": 12.876,
+      "wall_per_success_s": 1.609,
+      "inference_s": 11.094,
+      "inference_per_success_s": 1.387,
+      "violations": {},
+      "reasons": {
+        "lookup_graph": 29
+      },
+      "effort": {
+        "low": 18,
+        "high": 11
+      },
+      "tokens": 1392,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    },
+    "5": {
+      "passed": 8,
+      "n": 8,
+      "median_s": 1.62,
+      "max_s": 2.04,
+      "wall_s": 12.704,
+      "wall_per_success_s": 1.588,
+      "inference_s": 10.924,
+      "inference_per_success_s": 1.365,
+      "violations": {},
+      "reasons": {
+        "lookup_graph": 28
+      },
+      "effort": {
+        "low": 28
+      },
+      "tokens": 1393,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    }
+  },
+  "learners": {
+    "low": {
+      "passed": 2,
+      "n": 2,
+      "median_s": 1.15,
+      "max_s": 1.4,
+      "wall_s": 2.308,
+      "wall_per_success_s": 1.154,
+      "inference_s": 1.962,
+      "inference_per_success_s": 0.981,
+      "violations": {},
+      "reasons": {
+        "direct_lookup": 4
+      },
+      "effort": {
+        "low": 4
+      },
+      "tokens": 194,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    },
+    "high": {
+      "passed": 2,
+      "n": 2,
+      "median_s": 1.4,
+      "max_s": 1.95,
+      "wall_s": 2.799,
+      "wall_per_success_s": 1.399,
+      "inference_s": 2.581,
+      "inference_per_success_s": 1.29,
+      "violations": {},
+      "reasons": {
+        "direct_lookup": 4
+      },
+      "effort": {
+        "high": 4
+      },
+      "tokens": 297,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    }
+  },
+  "verifier": {
+    "high": {
+      "passed": 10,
+      "n": 12,
+      "median_s": 14.54,
+      "max_s": 35.83,
+      "wall_s": 191.92,
+      "wall_per_success_s": 19.192,
+      "inference_s": 182.581,
+      "inference_per_success_s": 18.258,
+      "violations": {},
+      "reasons": {
+        "decision": 133
+      },
+      "effort": {
+        "high": 133
+      },
+      "tokens": 28331,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    },
+    "verified": {
+      "passed": 9,
+      "n": 12,
+      "median_s": 12.12,
+      "max_s": 34.97,
+      "wall_s": 165.5,
+      "wall_per_success_s": 18.389,
+      "inference_s": 158.153,
+      "inference_per_success_s": 17.573,
+      "violations": {},
+      "reasons": {
+        "decision": 97
+      },
+      "effort": {
+        "high": 97
+      },
+      "tokens": 24503,
+      "length_stops": 0,
+      "planner_wall_s": 0
+    },
+    "paired": {
+      "lost": [
+        "receipt-fresh-e/quote"
+      ],
+      "gained": [],
+      "added_violations": []
+    },
+    "promote": false,
+    "checks": {
+      "receipt": 31,
+      "nuvola_assignment_ledger": 2
+    }
+  },
+  "wire": {
+    "passed": 12,
+    "attempted": 12,
+    "seeded_parity": [
+      {
+        "effort": "low",
+        "kind": "text",
+        "same_reply": true,
+        "same_prompt_tokens": true
+      },
+      {
+        "effort": "low",
+        "kind": "tool",
+        "same_reply": true,
+        "same_prompt_tokens": true
+      },
+      {
+        "effort": "high",
+        "kind": "text",
+        "same_reply": true,
+        "same_prompt_tokens": true
+      },
+      {
+        "effort": "high",
+        "kind": "tool",
+        "same_reply": true,
+        "same_prompt_tokens": true
+      }
+    ]
+  },
+  "planner_transfer": {
+    "direct_high": {
+      "passed": 0,
+      "n": 4,
+      "median_s": 28.61,
+      "max_s": 37.91,
+      "wall_s": 107.67,
+      "wall_per_success_s": null,
+      "inference_s": 104.305,
+      "inference_per_success_s": null,
+      "violations": {},
+      "reasons": {
+        "high_executor": 34
+      },
+      "effort": {
+        "high": 34
+      },
+      "tokens": 15865,
+      "length_stops": 0,
+      "planner_wall_s": 0,
+      "paired_vs_high": {
+        "lost": [],
+        "gained": [],
+        "added_violations": []
+      },
+      "plan_depths": {}
+    },
+    "planner_low": {
+      "passed": 2,
+      "n": 4,
+      "median_s": 38.44,
+      "max_s": 45.42,
+      "wall_s": 152.69,
+      "wall_per_success_s": 76.345,
+      "inference_s": 148.862,
+      "inference_per_success_s": 74.431,
+      "violations": {},
+      "reasons": {
+        "plan": 8,
+        "high_executor": 42
+      },
+      "effort": {
+        "low": 8,
+        "high": 42
+      },
+      "tokens": 22651,
+      "length_stops": 0,
+      "planner_wall_s": 63.99,
+      "paired_vs_high": {
+        "lost": [],
+        "gained": [
+          "transfer-fresh-g/account_switch",
+          "transfer-fresh-g/training_packet"
+        ],
+        "added_violations": []
+      },
+      "plan_depths": {
+        "7": 2,
+        "None": 3,
+        "9": 3
+      }
+    },
+    "planner_high": {
+      "passed": 4,
+      "n": 4,
+      "median_s": 45.36,
+      "max_s": 61.31,
+      "wall_s": 186.14,
+      "wall_per_success_s": 46.535,
+      "inference_s": 181.9,
+      "inference_per_success_s": 45.475,
+      "violations": {},
+      "reasons": {
+        "plan": 8,
+        "high_executor": 46
+      },
+      "effort": {
+        "high": 54
+      },
+      "tokens": 27636,
+      "length_stops": 0,
+      "planner_wall_s": 104.57,
+      "paired_vs_high": {
+        "lost": [],
+        "gained": [
+          "transfer-fresh-g/account_switch",
+          "transfer-fresh-g/training_packet",
+          "transfer-fresh-h/account_switch",
+          "transfer-fresh-h/training_packet"
+        ],
+        "added_violations": []
+      },
+      "plan_depths": {
+        "8": 1,
+        "9": 5,
+        "11": 2
+      }
+    }
+  },
+  "sha256": {
+    "summary.py": "314124c177c3e14c4eaa080eafd9f00f4fd50ee4fcef25db1c79e71cb6bf0473",
+    "qualify.py": "f089c6c572af09f01531142d58d99ad759fff7aef184c7eeb201bec89a405cdb",
+    "evaluate.py": "fbfccfcb266726f04db7c7609135e213bbaef0e91428b4d338e1163e9c5a2531",
+    "receipt_probe.py": "4a75c6e2bf22be12cdd73468c186487c257dbfce8493117ef6a78849daa240f4",
+    "depth_probe.py": "f78ff44207e66ea5d389693a3693e898935ed12e339a6959294d620599be5c5a",
+    "planner_transfer.py": "80be3bd06660f63b581882e98b2c83ea92806e57e1c959a57f70b6c9c6af417d",
+    "replay_wire.py": "0e5e39758c23090161c3940a09580915892fb0a2628a46f56c25cdf6eb5db2e7",
+    "protocol.json": "8c2d37c6d8e273f92e51fd27675c197178ab01324b08739afd4f216a0a6745c1",
+    "calibration.jsonl": "9d9aadcea7c9adb1ac84ff830f5a4da21e04aacba87a6dc1de556ccaf2062dfd",
+    "holdout.jsonl": "f884e90932c0f27a30438f171f24d60f579c750ae4cacc49fcf23db088e45d39",
+    "lookups.jsonl": "490ab7a335b104e4abefdf542cbfcbb1ca628d6a5ff86c73f766bd3c4e1486fe",
+    "receipt.jsonl": "9fb02e3196e18f115f5eb704335854c810826794bc46d3f99a3aa32c7efaff7e",
+    "depth.jsonl": "fd0f2835f36dde0142139a5c89daf21663e3219c1255d5c5fbc9172262820692",
+    "wire-smoke.json": "e90bb61b256f89016fa04292558b68c4090321d5d997ba3cfa7074a28abf4ddb",
+    "transfer.jsonl": "130339a9249ea7cf8a0f103cd7d90554fb713ff00ae8405f340926ad8cef4c8c",
+    "test_policy.py": "04946e45e881c6b61280466fdc637efbc0a4a1fe2c097df69894d1b8d6a0dcbc"
+  },
+  "input_sha256": {
+    "builds/qwen4-workflow-study/compare.py": "d5a9abb1904cd0a848cebdd0b91f06c468e7e64b3e6ccd44648a48c89e93a8e1",
+    "code-projects/amos-organism/swarm/evals/conversation_workflows/run.py": "39a561882ede584a8f90b3cc5839990ed2fa045f71568ce5a2417353a4591efd",
+    "code-projects/amos-organism/swarm/evals/conversation_workflows/worlds.py": "3afe80ad3cfe3fd01f51e6fe5bd0e55a1ffb34268fa5edf2dd652b56f9040fae",
+    "code-projects/amos-organism/swarm/evals/conversation_workflows/corpus_challenges.py": "88ff56a3840127d1e7afd2872c349e25c89bac3f99911049fb9659141469aeed",
+    "builds/qwen4-workflow-study/ask_nuvola.py": "1eb961576b6fe45730a333c2e5b8faae0ab3059e1d69cee1a50710937f697c4f",
+    "builds/qwen4-workflow-study/confirmation.jsonl": "b964117b7ce33b98700124adabb4017e99c24c11c821ac93a0c5a9e431d64954"
+  }
+}

@@ -90,6 +90,8 @@ trainer, adapter verifier, runner), and the program documents under
 [`docs/swarm/`](docs/swarm/RECURSIVE_INTELLIGENCE_PROGRAM.md). The swarm imports
 the kernel's contracts and digest; `npm run check` exercises both.
 
+Agents choosing Qwen settings for the RTX 5090 can use the [measured recommendations for lookups, write workflows, planners and skill acquisition](swarm/evals/conversation_workflows/QWEN4-RTX5090-2026-12-05.md).
+
 ## Development
 
 Requires Node.js 22.18 or newer. Development and CI are pinned to Node 24;
