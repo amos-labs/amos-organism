@@ -13,7 +13,7 @@ REGION="${AWS_REGION:-us-east-1}"
 RUN_ID="${1:-stage1-qwen4-5090-20261209}"
 CONTRACT_ID="${2:-${RUN_ID}-r32-s20261209}"
 BUCKET="${AMOS_RESEARCH_ARTIFACT_BUCKET:-amos-qwen-research-plane-637423327454-us-east-1}"
-TRAINER_IMAGE_URI="${AMOS_TRAINER_IMAGE_URI:-637423327454.dkr.ecr.us-east-1.amazonaws.com/amos-qwen-research-plane/trainer@sha256:fb5225987ae4e5ffbab8e42070e36f82500971fb33356cb30730adefd5dbc8a4}"
+TRAINER_IMAGE_URI="${AMOS_TRAINER_IMAGE_URI:-637423327454.dkr.ecr.us-east-1.amazonaws.com/amos-qwen-research-plane/trainer@sha256:62a17ec56eeb8face401fe1caccf5236ea97c460e9697822bca4b2be78e1bcec}"
 CONTRACT_PARAM="${AMOS_TRAINER_CONTRACT_PARAMETER:-/amos/amos-qwen-research-plane/trainer/contract-uri}"
 CONTRACT_URI="s3://${BUCKET}/stage1/${RUN_ID}/training-contracts/${CONTRACT_ID}.json"
 OUTPUT_URI="s3://${BUCKET}/stage1/${RUN_ID}/runs/${CONTRACT_ID}"
@@ -29,7 +29,7 @@ REGION_TARGETS=(
   "us-east-2|ami-0e421ab1c193cc08c|sg-0933e8f417e266dc1|auto"
   "us-west-2|ami-0c0bd0f9e3838fe5c|default|auto"
 )
-INSTANCE_TYPES=(g7e.2xlarge g7e.4xlarge)
+INSTANCE_TYPES=(g7e.4xlarge g7e.2xlarge)
 RETRY_SECONDS="${AMOS_CAPACITY_RETRY_SECONDS:-180}"
 MAX_WAIT_HOURS="${AMOS_CAPACITY_MAX_WAIT_HOURS:-18}"
 

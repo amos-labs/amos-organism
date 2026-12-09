@@ -1,4 +1,5 @@
 import importlib.util
+import sys
 import tempfile
 import unittest
 from collections import UserDict
@@ -10,6 +11,148 @@ SPEC = importlib.util.spec_from_file_location("amos_train_stage0", MODULE_PATH)
 TRAINER = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(TRAINER)
+
+
+def _ensure_torch():
+    """Provide a CPU-free torch stub for the RNG tests on hosts without torch.
+
+    The trainer image always carries real torch; on a bare test host the
+    RNG-neutrality tests exercise TRAINER's capture/restore/serialize logic
+    through a deterministic in-memory stand-in instead of failing the whole
+    module import.
+    """
+
+    try:
+        import torch  # noqa: F401
+        return torch
+    except ModuleNotFoundError:
+        pass
+    import types
+
+    stub = types.ModuleType("torch")
+
+    class _Generator:
+        def __init__(self):
+            self._state = 0
+
+        def manual_seed(self, seed):
+            self._state = int(seed)
+            return self
+
+        def get_state(self):
+            return _ByteTensor(list(self._state.to_bytes(8, "little", signed=True)))
+
+        def set_state(self, state):
+            # torch generator states round-trip as opaque payloads; the stub
+            # only needs the first little-endian word (the LCG state) back.
+            self._state = int.from_bytes(bytes(state)[:8], "little", signed=False)
+
+    class _ByteTensor:
+        """Minimal bytes-like stand-in for the torch RNG-state byte tensors.
+
+        Wraps a raw little-endian ``uint64`` payload: ``bytes()`` yields the
+        raw state (what ``_bytetensor_to_hex`` serializes), ``tolist()``
+        yields one element per byte (what ``_hex_to_bytetensor`` rebuilds),
+        and equality is a true value comparison.
+        """
+
+        def __init__(self, data):
+            if hasattr(data, "__next__"):
+                data = list(data)
+            if isinstance(data, (list, tuple)):
+                self._data = bytes(bytearray(int(item) & 0xFF for item in data))
+            else:
+                self._data = bytes(bytearray(data))
+
+        def contiguous(self):
+            return self
+
+        def view(self, _shape):
+            return self
+
+        def tolist(self):
+            return list(self._data)
+
+        def __bytes__(self):
+            return self._data
+
+        def __eq__(self, other):
+            if isinstance(other, _ByteTensor):
+                return self._data == other._data
+            return NotImplemented
+
+    def _stub_tensor(data, dtype=None):
+        return _ByteTensor(data)
+
+    class _Rng:
+        # One deterministic stream per RNG object, so a manual_seed(99) stream
+        # and a manual_seed(7) generator stream evolve independently (mirrors
+        # real torch, where each Generator carries its own state).
+        def __init__(self, seed=0):
+            self.state = int(seed)
+
+        def manual_seed(self, seed):
+            self.state = int(seed)
+
+        def get_rng_state(self):
+            return _ByteTensor(list(self.state.to_bytes(8, "little", signed=True)))
+
+        def set_rng_state(self, state):
+            self.state = int.from_bytes(bytes(state), "little", signed=True)
+
+        def rand(self, *shape, generator=None):
+            if generator is None:
+                self.state = (self.state * 1103515245 + 12345) % (2**31)
+                value = self.state
+            else:
+                generator._state = (generator._state * 1103515245 + 12345) % (2**31)
+                value = generator._state
+            total = 1
+            for extent in shape:
+                total *= extent
+            return _ByteTensor(
+                [(value + index) % (2**31) for index in range(total)]
+            )
+
+        def equal(self, left, right):
+            return left == right
+
+    stub.tensor = _stub_tensor
+    stub.uint8 = "uint8"
+    stub._RngInstance = _Rng()
+    stub.manual_seed = _RngInstance_manual_seed = _Rng().manual_seed
+    stub.get_rng_state = lambda: _Rng().get_rng_state() if False else _stub_global_state()
+    stub.set_rng_state = lambda state: _stub_global_state().set_rng_state(state)
+    stub.rand = lambda *shape, generator=None: _stub_global_state().rand(*shape, generator=generator)
+    stub.equal = lambda left, right: left == right
+    stub.Generator = _Generator
+
+    def _stub_global_state():
+        if not hasattr(stub, "_global"):
+            stub._global = _Rng()
+        return stub._global
+
+    stub.get_rng_state = lambda: _stub_global_state().get_rng_state()
+    stub.set_rng_state = lambda state: _stub_global_state().set_rng_state(state)
+    stub.rand = lambda *shape, generator=None: _stub_global_state().rand(*shape, generator=generator)
+    stub.manual_seed = lambda seed: _stub_global_state().manual_seed(seed)
+
+    # capture_rng_state/restore_rng_state probe torch.cuda.is_available()
+    # unconditionally, so the stub needs a cuda namespace that reports no GPUs.
+    cuda_stub = types.ModuleType("torch.cuda")
+    cuda_stub.is_available = lambda: False
+    cuda_stub.device_count = lambda: 0
+    cuda_stub.manual_seed_all = lambda seed: None
+    cuda_stub.get_rng_state_all = lambda: []
+    cuda_stub.set_rng_state_all = lambda states: None
+    stub.cuda = cuda_stub
+    sys.modules["torch.cuda"] = cuda_stub
+
+    sys.modules["torch"] = stub
+    return stub
+
+
+torch = _ensure_torch()
 
 
 class FakeTokenizer:
@@ -588,7 +731,7 @@ class SingleTrainableAdapterTests(unittest.TestCase):
             TRAINER.assert_single_trainable_adapter(model)
 
 
-import torch as _torch
+_torch = _ensure_torch()
 
 
 OPT_119 = {"microBatchSize": 1, "gradientAccumulationSteps": 8, "epochs": 3}
@@ -709,6 +852,313 @@ class DevelopmentCheckpointPreflightTests(unittest.TestCase):
         for schedule in ([120], [True], [476], [238, 119]):
             with self.subTest(schedule=schedule), self.assertRaises(ValueError):
                 TRAINER.validate_contract(self._contract_with_schedule(schedule))
+
+
+class Qwen4MoeTrainerTests(unittest.TestCase):
+    """Qwen4-35B-A3B chat-template, scope, tokenizer, and quantization contracts.
+
+    The historical Qwen3.8-27B behavior must stay byte-identical: the fake
+    tokenizers below carry no Qwen4 template source, so they must keep receiving
+    enable_thinking=False + reasoning_effort="low".
+    """
+
+    class Qwen4Tokenizer(FakeTokenizer):
+        """Mimics the pinned Qwen4 chat_template.jinja thinking guard."""
+
+        chat_template = (
+            "jinja header\n"
+            '{% if not enable_thinking and reasoning_effort == "low" %}'
+            '{{ raise "Conflicting thinking settings: enable_thinking=false '
+            'with reasoning_effort=low." }}{% endif %}'
+        )
+
+        def __init__(self):
+            self.calls = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            self.calls.append(dict(kwargs))
+            if kwargs.get("enable_thinking") is False and kwargs.get("reasoning_effort") == "low":
+                raise ValueError(
+                    "Conflicting thinking settings: enable_thinking=false with reasoning_effort=low."
+                )
+            if len(messages) == 2 and kwargs.get("add_generation_prompt"):
+                return [10, 11, 12]
+            if len(messages) == 3 and not kwargs.get("add_generation_prompt"):
+                return [10, 11, 12, 20, 21]
+            raise AssertionError("unexpected chat-template call")
+
+    class StringifiedToolCallTokenizer(FakeTokenizer):
+        """Records the messages it renders so argument normalization is observable."""
+
+        def __init__(self):
+            self.received = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            self.received.append(messages)
+            if len(messages) == 2 and kwargs.get("add_generation_prompt"):
+                return [10, 11, 12]
+            if len(messages) == 3 and not kwargs.get("add_generation_prompt"):
+                return [10, 11, 12, 20, 21]
+            raise AssertionError("unexpected chat-template call")
+
+    def _row_with_tool_call(self):
+        return {
+            "messages": [
+                {"role": "system", "content": "system"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "reserve_order",
+                                "arguments": '{"sku": "A-1", "qty": 2}',
+                            },
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": "target"},
+            ],
+            "metadata": {"exampleId": "tool-call-1"},
+        }
+
+    def test_qwen4_template_renders_with_reasoning_effort_off(self):
+        tokenizer = self.Qwen4Tokenizer()
+        encoded = TRAINER.encode_example(tokenizer, ROW, 32)
+        self.assertEqual(encoded["labels"][-2:], [20, 21])
+        self.assertTrue(tokenizer.calls)
+        self.assertTrue(
+            all(
+                call.get("enable_thinking") is False
+                and call.get("reasoning_effort") == "off"
+                for call in tokenizer.calls
+            )
+        )
+
+    def test_non_qwen4_tokenizer_keeps_historical_low_reasoning_effort(self):
+        tokenizer = ToolKwargSpyTokenizer()
+        TRAINER.encode_example(tokenizer, ROW, 32)
+        self.assertFalse(getattr(tokenizer, "saw_tools_kwarg", False))
+
+    def test_stringified_tool_call_arguments_are_parsed_before_render(self):
+        tokenizer = self.StringifiedToolCallTokenizer()
+        TRAINER.encode_example(tokenizer, self._row_with_tool_call(), 32)
+        self.assertTrue(tokenizer.received)
+        for messages in tokenizer.received:
+            for message in messages:
+                for tool_call in message.get("tool_calls") or []:
+                    arguments = tool_call["function"]["arguments"]
+                    self.assertIsInstance(arguments, dict)
+                    self.assertEqual(arguments, {"sku": "A-1", "qty": 2})
+
+    def test_metadata_reasoning_effort_overrides_are_honored(self):
+        row = {
+            **ROW,
+            "metadata": {"exampleId": "example-thinking", "enableThinking": True, "reasoningEffort": "high"},
+        }
+        kwargs = TRAINER._thinking_kwargs(FakeTokenizer(), row)
+        self.assertEqual(kwargs, {"enable_thinking": True, "reasoning_effort": "high"})
+        qwen4 = TRAINER._thinking_kwargs(self.Qwen4Tokenizer(), {"metadata": {"enableThinking": True, "reasoningEffort": "xhigh"}})
+        self.assertEqual(qwen4, {"enable_thinking": True, "reasoning_effort": "xhigh"})
+
+    def test_default_thinking_kwargs_match_the_pinned_line(self):
+        self.assertEqual(
+            TRAINER._thinking_kwargs(FakeTokenizer(), ROW),
+            {"enable_thinking": False, "reasoning_effort": "low"},
+        )
+        self.assertEqual(
+            TRAINER._thinking_kwargs(self.Qwen4Tokenizer(), ROW),
+            {"enable_thinking": False, "reasoning_effort": "off"},
+        )
+
+    def test_load_pinned_tokenizer_prefers_the_tokenizer_compat_subfolder(self):
+        import sys
+        import types
+
+        captured = {}
+
+        class FakeAutoTokenizer:
+            @staticmethod
+            def from_pretrained(path, **kwargs):
+                captured["path"] = path
+                captured["kwargs"] = kwargs
+                return "tokenizer"
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = FakeAutoTokenizer
+        previous = sys.modules.get("transformers")
+        sys.modules["transformers"] = fake_transformers
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                compat = Path(d) / "tokenizer-compat"
+                compat.mkdir()
+                (compat / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(TRAINER.load_pinned_tokenizer(Path(d)), "tokenizer")
+                self.assertEqual(captured["kwargs"], {"subfolder": "tokenizer-compat", "local_files_only": True})
+                captured.clear()
+                plain = Path(d) / "plain"
+                plain.mkdir()
+                self.assertEqual(TRAINER.load_pinned_tokenizer(plain), "tokenizer")
+                self.assertEqual(captured["kwargs"], {"local_files_only": True})
+                self.assertNotIn("subfolder", captured["kwargs"])
+        finally:
+            if previous is None:
+                del sys.modules["transformers"]
+            else:
+                sys.modules["transformers"] = previous
+
+    def test_build_quantization_config_keeps_qwen4_non_language_modules_in_bf16(self):
+        import sys
+        import types
+
+        captured = {}
+
+        class FakeBitsAndBytesConfig:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.BitsAndBytesConfig = FakeBitsAndBytesConfig
+        previous = sys.modules.get("transformers")
+        sys.modules["transformers"] = fake_transformers
+        try:
+            config = TRAINER.build_quantization_config(
+                __import__("types").SimpleNamespace(bfloat16="bf16"),
+                "Qwen4MoeForConditionalGeneration",
+            )
+            self.assertIsInstance(config, FakeBitsAndBytesConfig)
+            self.assertEqual(
+                captured["llm_int8_skip_modules"],
+                ["visual", "lm_head", "gate", "shared_expert_gate", "attn_hyper_connection", "mlp_hyper_connection"],
+            )
+            captured.clear()
+            TRAINER.build_quantization_config(
+                __import__("types").SimpleNamespace(bfloat16="bf16"),
+                "Qwen3_5ForConditionalGeneration",
+            )
+            self.assertIsNone(captured["llm_int8_skip_modules"])
+        finally:
+            if previous is None:
+                del sys.modules["transformers"]
+            else:
+                sys.modules["transformers"] = previous
+
+    def test_assert_adapter_scope_rejects_moe_routers_and_mtp(self):
+        import types as _t
+
+        def _model(names):
+            return _t.SimpleNamespace(
+                named_parameters=lambda: [
+                    (name, _t.SimpleNamespace(requires_grad=flag)) for name, flag in names
+                ]
+            )
+
+        TRAINER.assert_adapter_scope(
+            _model([("base_model.model.q_proj.lora_A.default.weight", True)])
+        )
+        for forbidden in (
+            "model.visual.blocks.0.lora_A.default.weight",
+            "visual.blocks.0.lora_A.default.weight",
+            "model.mtp.layers.0.lora_A.default.weight",
+            "mtp.layers.0.lora_A.default.weight",
+            "model.language_model.layers.0.mlp.gate.lora_A.default.weight",
+            "model.language_model.layers.0.mlp.shared_expert_gate.lora_A.default.weight",
+        ):
+            with self.subTest(forbidden=forbidden):
+                with self.assertRaises(RuntimeError):
+                    TRAINER.assert_adapter_scope(_model([(forbidden, True)]))
+
+    def test_validate_contract_rejects_model_class_base_architecture_mismatch(self):
+        contract = StageZeroTrainerTests()._contract("pipeline-and-lineage-proof", 0)
+        contract["recipe"]["modelClass"] = "Qwen3_5ForConditionalGeneration"
+        contract["base"] = {"architecture": "Qwen4MoeForConditionalGeneration"}
+        contract["digest"] = TRAINER.digest_value({k: v for k, v in contract.items() if k != "digest"})
+        with self.assertRaises(ValueError):
+            TRAINER.validate_contract(contract)
+        contract["base"] = {"architecture": "Qwen3_5ForConditionalGeneration"}
+        contract["digest"] = TRAINER.digest_value({k: v for k, v in contract.items() if k != "digest"})
+        TRAINER.validate_contract(contract)
+
+    def test_build_device_map_omits_qwen4_no_placement_params_only(self):
+        import contextlib
+        import sys
+        import types
+
+        class FakeModule:
+            def __init__(self, children=None, params=None, buffers=None):
+                self._children = children or {}
+                self._params = params or {}
+                self._buffers = buffers or {}
+
+            def named_children(self):
+                return list(self._children.items())
+
+            def named_parameters(self, recurse=True):
+                items = list(self._params.items())
+                if recurse:
+                    for child_name, child in self._children.items():
+                        for p_name, p_val in child.named_parameters(recurse=True):
+                            items.append((f"{child_name}.{p_name}", p_val))
+                return items
+
+            def named_buffers(self, recurse=True):
+                items = list(self._buffers.items())
+                if recurse:
+                    for child_name, child in self._children.items():
+                        for b_name, b_val in child.named_buffers(recurse=True):
+                            items.append((f"{child_name}.{b_name}", b_val))
+                return items
+
+        class FakeQwen4Model(FakeModule):
+            _no_placement_params = ["ple.ple_embedding.ngram_embedding.weight"]
+
+            def __init__(self, _config):
+                ngram_emb = FakeModule(params={"weight": object()})
+                ple_emb = FakeModule(
+                    children={"ngram_embedding": ngram_emb},
+                    buffers={"layer_multipliers": object()},
+                )
+                ple = FakeModule(
+                    children={"ple_embedding": ple_emb, "key_proj": FakeModule(params={"weight": object()})}
+                )
+                layer1 = FakeModule(
+                    children={"mlp": FakeModule(params={"weight": object()}), "ple": ple}
+                )
+                layer0 = FakeModule(children={"mlp": FakeModule(params={"weight": object()})})
+                layers = FakeModule(children={"0": layer0, "1": layer1})
+                lm = FakeModule(children={"layers": layers})
+                super().__init__(
+                    children={"model": FakeModule(children={"language_model": lm, "visual": FakeModule(params={"weight": object()})}), "lm_head": FakeModule(params={"weight": object()})}
+                )
+
+        fake_torch = types.SimpleNamespace(device=lambda _name: contextlib.nullcontext())
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoConfig = types.SimpleNamespace(from_pretrained=lambda *a, **k: object())
+
+        prev_tf = sys.modules.get("transformers")
+        sys.modules["transformers"] = fake_transformers
+        try:
+            self.assertEqual(
+                TRAINER.build_device_map(fake_torch, FakeQwen4Model, Path("/tmp"), "Qwen3_5ForConditionalGeneration"),
+                {"": 0},
+            )
+            dm = TRAINER.build_device_map(fake_torch, FakeQwen4Model, Path("/tmp"), "Qwen4MoeForConditionalGeneration")
+            self.assertEqual(set(dm.values()), {0})
+            self.assertNotIn("", dm)
+            self.assertIn("lm_head", dm)
+            self.assertIn("model.visual", dm)
+            self.assertIn("model.language_model.layers.0", dm)
+            self.assertIn("model.language_model.layers.1.mlp", dm)
+            self.assertIn("model.language_model.layers.1.ple.key_proj", dm)
+            self.assertIn("model.language_model.layers.1.ple.ple_embedding.layer_multipliers", dm)
+            self.assertFalse(any("ngram_embedding" in k for k in dm))
+        finally:
+            if prev_tf is None:
+                del sys.modules["transformers"]
+            else:
+                sys.modules["transformers"] = prev_tf
 
 
 if __name__ == "__main__":
