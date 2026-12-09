@@ -184,11 +184,49 @@ if [[ "$REUSED_EXISTING" == "true" ]]; then
     sleep 15
   done
   log "Trainer $INSTANCE_ID ($TRAINER_REGION) online via SSM; dispatching Stage-1 container (auto-shutdown on exit)."
+  SSM_PARAMS="$(python3 - "$REGION" "$ARTIFACT_REGION" "$TRAINER_IMAGE_URI" "$CONTRACT_URI" "$OUTPUT_URI" <<'PY'
+import json, sys
+region, art_region, img, contract_uri, out_uri = sys.argv[1:6]
+inner = (
+    f"set +e; "
+    f"docker run --name amos-qwen-stage1-trainer --gpus all --ipc=host --network=bridge --read-only "
+    f"--tmpfs /tmp:rw,noexec,nosuid,size=16g "
+    f"--env AMOS_TRAINING_CONTRACT_URI={contract_uri} "
+    f"--env AWS_REGION={art_region} --env AWS_DEFAULT_REGION={art_region} "
+    f"--env TORCH_DISABLE_NATIVE_JIT=1 "
+    f"--env HF_HOME=/home/trainer/.cache/huggingface "
+    f"--env TRITON_CACHE_DIR=/home/trainer/.triton/cache "
+    f"--env CUDA_CACHE_PATH=/home/trainer/.nv/ComputeCache "
+    f"--volume /opt/amos-stage0:/work/stage0:rw "
+    f"--volume /opt/amos-huggingface:/home/trainer/.cache/huggingface:rw "
+    f"--volume /opt/amos-triton:/home/trainer/.triton:rw "
+    f"--volume /opt/amos-nvidia-cache:/home/trainer/.nv:rw "
+    f"{img} > /opt/amos-stage0/container.log 2>&1; "
+    f"STATUS=$?; echo $STATUS > /opt/amos-stage0/container-exit-status; "
+    f"aws s3 cp /opt/amos-stage0/container.log {out_uri}/container.log --region {art_region} --only-show-errors || true; "
+    f"sync; shutdown -h now"
+)
+cmds = [
+    "#!/bin/bash",
+    "set -euo pipefail",
+    "export HOME=/root",
+    "install -d -m 0750 -o 10001 -g 10001 /opt/amos-stage0 /opt/amos-huggingface /opt/amos-triton /opt/amos-nvidia-cache",
+    "find /opt/amos-stage0 -maxdepth 1 -type f ! -name upstream-lineage-receipt.json -delete",
+    "rm -rf /opt/amos-stage0/dataset /opt/amos-stage0/adapter /opt/amos-stage0/vllm-proof*",
+    f"aws ecr get-login-password --region {art_region} | docker login --username AWS --password-stdin 637423327454.dkr.ecr.us-east-1.amazonaws.com",
+    f"docker pull {img}",
+    "docker rm -f amos-qwen-stage1-trainer >/dev/null 2>&1 || true",
+    f"nohup bash -c {json.dumps(inner)} > /var/log/amos-stage1-trainer.log 2>&1 &",
+    "echo dispatched",
+]
+print(json.dumps({"commands": cmds}))
+PY
+)"
   aws --region "$TRAINER_REGION" ssm send-command \
     --instance-ids "$INSTANCE_ID" \
     --document-name AWS-RunShellScript \
     --comment "AMOS autonomous Qwen4 Stage-1 training" \
-    --parameters "{\"commands\":[\"#!/bin/bash\",\"set -euo pipefail\",\"export HOME=/root\",\"install -d -m 0750 -o 10001 -g 10001 /opt/amos-stage0 /opt/amos-huggingface /opt/amos-triton /opt/amos-nvidia-cache\",\"find /opt/amos-stage0 -maxdepth 1 -type f ! -name upstream-lineage-receipt.json -delete\",\"rm -rf /opt/amos-stage0/dataset /opt/amos-stage0/adapter /opt/amos-stage0/vllm-proof*\",\"aws ecr get-login-password --region ${ARTIFACT_REGION} | docker login --username AWS --password-stdin 637423327454.dkr.ecr.us-east-1.amazonaws.com\",\"docker pull ${TRAINER_IMAGE_URI}\",\"docker rm -f amos-qwen-stage1-trainer >/dev/null 2>&1 || true\",\"nohup bash -c 'set +e; docker run --name amos-qwen-stage1-trainer --gpus all --ipc=host --network=bridge --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16g --env AMOS_TRAINING_CONTRACT_URI=${CONTRACT_URI} --env AWS_REGION=${ARTIFACT_REGION} --env AWS_DEFAULT_REGION=${ARTIFACT_REGION} --env TORCH_DISABLE_NATIVE_JIT=1 --env HF_HOME=/home/trainer/.cache/huggingface --env TRITON_CACHE_DIR=/home/trainer/.triton/cache --env CUDA_CACHE_PATH=/home/trainer/.nv/ComputeCache --volume /opt/amos-stage0:/work/stage0:rw --volume /opt/amos-huggingface:/home/trainer/.cache/huggingface:rw --volume /opt/amos-triton:/home/trainer/.triton:rw --volume /opt/amos-nvidia-cache:/home/trainer/.nv:rw ${TRAINER_IMAGE_URI} > /opt/amos-stage0/container.log 2>&1; STATUS=\$?; printf \"%s\\n\" \"\$STATUS\" > /opt/amos-stage0/container-exit-status; aws s3 cp /opt/amos-stage0/container.log ${OUTPUT_URI}/container.log --region ${ARTIFACT_REGION} --only-show-errors || true; sync; shutdown -h now' > /var/log/amos-stage1-trainer.log 2>&1 &\",\"echo dispatched\"]}" >/dev/null
+    --parameters "$SSM_PARAMS" >/dev/null
 fi
 
 # Wait for the trainer instance to finish and power itself off
