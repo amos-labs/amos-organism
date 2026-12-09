@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -49,6 +50,143 @@ PARENT_PROOF_EXIT_CRITERIA = (
     "parentFileShaAndLoadedTensorDigestAreDistinctIdentities",
 )
 SHA256_HEX = re.compile(r"^[a-f0-9]{64}$")
+# The trainer substrate supports two pinned upstream model lines. The historical
+# Qwen3.8-27B line keeps its exact 27B behavior (enable_thinking=False +
+# reasoning_effort="low"); the Qwen4-35B-A3B MoE line renders through its
+# chat_template.jinja, which rejects conflicting thinking settings and
+# stringified tool-call arguments.
+SUPPORTED_MODEL_ARCHITECTURES = {
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+}
+QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
+
+
+def resolve_model_class(architecture: Any) -> Any:
+    """Resolve the pinned multimodal model class from the contract architecture."""
+
+    if architecture not in SUPPORTED_MODEL_ARCHITECTURES:
+        raise ValueError(f"unsupported checkpoint architecture: {architecture!r}")
+    from transformers import (
+        Qwen3_5ForConditionalGeneration,
+        Qwen4MoeForConditionalGeneration,
+    )
+
+    return (
+        Qwen4MoeForConditionalGeneration
+        if architecture == QWEN4_MOE_ARCHITECTURE
+        else Qwen3_5ForConditionalGeneration
+    )
+
+
+def is_qwen4_template(tokenizer: Any) -> bool:
+    """Detect the Qwen4 chat template by its pinned template source."""
+
+    template = getattr(tokenizer, "chat_template", "") or ""
+    if not isinstance(template, str):
+        return False
+    return "Conflicting thinking settings" in template
+
+
+def load_pinned_tokenizer(snapshot: Path) -> Any:
+    """Load the tokenizer pinned next to the checkpoint.
+
+    Qwen4 canonical checkpoints carry a ``tokenizer-compat`` subfolder whose
+    ``tokenizer_config.json`` binds the fast ``TokenizersBackend`` to the pinned
+    ``chat_template.jinja``. Loading that subfolder keeps the trainer on the
+    pinned template without ``trust_remote_code=True``.
+    """
+
+    from transformers import AutoTokenizer
+
+    compat_config = Path(snapshot) / "tokenizer-compat" / "tokenizer_config.json"
+    if compat_config.is_file():
+        return AutoTokenizer.from_pretrained(
+            str(snapshot), subfolder="tokenizer-compat", local_files_only=True
+        )
+    return AutoTokenizer.from_pretrained(str(snapshot), local_files_only=True)
+
+
+def build_quantization_config(torch: Any, architecture: Any) -> Any:
+    """Build the 4-bit NF4 load config, keeping non-language modules in bfloat16.
+
+    For the Qwen4 MoE architecture, MoE routers (``gate``/``shared_expert_gate``),
+    the vision tower, ``lm_head``, and hyper-connections stay in bfloat16; only
+    the targeted decoder language linears are loaded in 4-bit.
+    """
+
+    from transformers import BitsAndBytesConfig
+
+    skip_modules = None
+    if architecture == QWEN4_MOE_ARCHITECTURE:
+        skip_modules = [
+            "visual",
+            "lm_head",
+            "gate",
+            "shared_expert_gate",
+            "attn_hyper_connection",
+            "mlp_hyper_connection",
+        ]
+    return BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        llm_int8_skip_modules=skip_modules,
+    )
+
+
+def build_device_map(torch: Any, model_class: Any, snapshot: Path, architecture: Any) -> dict[str, Any]:
+    """Build a single-GPU device_map that honors Qwen4 `_no_placement_params`.
+
+    Qwen4-35B-A3B includes a ~38 GiB hashed N-gram PLE embedding table listed in
+    `Qwen4MoePreTrainedModel._no_placement_params`. Passing `device_map={"": 0}`
+    forces that table onto GPU 0 and OOMs 96 GiB GPUs, while `device_map="auto"`
+    only triggers `_no_placement_params` on multi-GPU hosts. Building the explicit
+    single-GPU map with those parameters omitted keeps every transformer/MoE/vision
+    weight on GPU 0 while `transformers` leaves the N-gram table on CPU (where
+    `Qwen4MoeTextNGramEmbedding.forward` natively looks it up) with zero offload hooks.
+    """
+
+    if architecture != QWEN4_MOE_ARCHITECTURE:
+        return {"": 0}
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(snapshot, local_files_only=True)
+    with torch.device("meta"):
+        meta_model = model_class(config)
+    no_placement = tuple(getattr(meta_model, "_no_placement_params", ()) or ())
+    if not no_placement:
+        del meta_model
+        return {"": 0}
+
+    def is_no_placement(name: str) -> bool:
+        return any(name == target or name.endswith(f".{target}") for target in no_placement)
+
+    device_map: dict[str, Any] = {}
+
+    def assign(module: Any, prefix: str) -> None:
+        has_excluded = any(
+            is_no_placement(f"{prefix}.{p_name}" if prefix else p_name)
+            for p_name, _ in module.named_parameters()
+        )
+        if not has_excluded:
+            device_map[prefix] = 0
+            return
+        for child_name, child in module.named_children():
+            child_prefix = f"{prefix}.{child_name}" if prefix else child_name
+            assign(child, child_prefix)
+        for param_name, _ in module.named_parameters(recurse=False):
+            full_name = f"{prefix}.{param_name}" if prefix else param_name
+            if not is_no_placement(full_name):
+                device_map[full_name] = 0
+        for buf_name, _ in module.named_buffers(recurse=False):
+            full_name = f"{prefix}.{buf_name}" if prefix else buf_name
+            device_map[full_name] = 0
+
+    assign(meta_model, "")
+    del meta_model
+    return device_map or {"": 0}
 
 
 def normalize_initialization(contract: dict[str, Any]) -> dict[str, Any]:
@@ -338,11 +476,6 @@ def train(
     import torch
     from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
     from torch.utils.data import DataLoader, Dataset
-    from transformers import (
-        AutoTokenizer,
-        BitsAndBytesConfig,
-        Qwen3_5ForConditionalGeneration,
-    )
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("stage-zero training requires exactly one visible NVIDIA GPU")
@@ -360,7 +493,7 @@ def train(
 
     model_root = work / "base-model"
     snapshot = download_and_verify_checkpoint(contract["base"], model_root)
-    tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
+    tokenizer = load_pinned_tokenizer(snapshot)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -372,17 +505,14 @@ def train(
     tokenization = tokenization_receipt(encoded, contract)
     write_json(work / "tokenization-receipt.json", tokenization)
 
-    quantization = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(
+    quantization = build_quantization_config(torch, contract["base"]["architecture"])
+    model_class = resolve_model_class(contract["base"]["architecture"])
+    device_map = build_device_map(torch, model_class, snapshot, contract["base"]["architecture"])
+    model = model_class.from_pretrained(
         snapshot,
         local_files_only=True,
         quantization_config=quantization,
-        device_map={"": 0},
+        device_map=device_map,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
     )
@@ -666,12 +796,14 @@ def encode_example(tokenizer: Any, row: dict[str, Any], maximum_tokens: int) -> 
         messages[:-1],
         add_generation_prompt=True,
         tools=tools,
+        row=row,
     )
     full_ids = _chat_template_input_ids(
         tokenizer,
         messages,
         add_generation_prompt=False,
         tools=tools,
+        row=row,
     )
     if full_ids[: len(prompt_ids)] != prompt_ids:
         raise ValueError("assistant-token loss boundary is not a prefix of the full chat template")
@@ -688,27 +820,88 @@ def encode_example(tokenizer: Any, row: dict[str, Any], maximum_tokens: int) -> 
     }
 
 
+def _is_qwen4_architecture(tokenizer: Any) -> bool:
+    """True when the pinned tokenizer is the Qwen4 chat template.
+
+    Qwen4's ``chat_template.jinja`` raises "Conflicting thinking settings:
+    enable_thinking=false with reasoning_effort=low." so the trainer detects the
+    template by its source and renders Qwen4 rows with reasoning_effort="off".
+    """
+
+    template = getattr(tokenizer, "chat_template", "") or ""
+    if not isinstance(template, str):
+        return False
+    return "Conflicting thinking settings" in template
+
+
+def _normalize_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deep-copy messages and parse stringified tool-call arguments.
+
+    Qwen4's ``chat_template.jinja`` throws when ``tool_calls[].function.arguments``
+    is a JSON string instead of a dict, so each stringified ``arguments`` is
+    parsed into a dict before rendering. Tool-free rows pass through untouched.
+    """
+
+    normalized = copy.deepcopy(messages)
+    for message in normalized:
+        if not isinstance(message, dict):
+            continue
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        for tool_call in tool_calls:
+            if not isinstance(tool_call, dict):
+                continue
+            function = tool_call.get("function")
+            if not isinstance(function, dict):
+                continue
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    function["arguments"] = json.loads(arguments)
+                except (ValueError, TypeError):
+                    pass
+    return normalized
+
+
+def _thinking_kwargs(tokenizer: Any, row: dict[str, Any] | None) -> dict[str, Any]:
+    """Pick the enable_thinking/reasoning_effort pair for the pinned template.
+
+    A row that explicitly requests thinking (metadata.enableThinking is True with
+    a recognized metadata.reasoningEffort) is honored; otherwise Qwen4 rows render
+    with reasoning_effort="off" and non-Qwen4 rows keep the historical low setting.
+    """
+
+    metadata = (row or {}).get("metadata", {}) if isinstance(row, dict) else {}
+    requested_effort = metadata.get("reasoningEffort")
+    if metadata.get("enableThinking") is True and requested_effort in ("low", "high", "xhigh"):
+        return {"enable_thinking": True, "reasoning_effort": requested_effort}
+    if _is_qwen4_architecture(tokenizer):
+        return {"enable_thinking": False, "reasoning_effort": "off"}
+    return {"enable_thinking": False, "reasoning_effort": "low"}
+
+
 def _chat_template_input_ids(
     tokenizer: Any,
     messages: list[dict[str, Any]],
     *,
     add_generation_prompt: bool,
     tools: Any = None,
+    row: dict[str, Any] | None = None,
 ) -> list[int]:
     """Normalize Transformers 4.x lists and 5.x BatchEncoding results."""
 
     template_kwargs: dict[str, Any] = dict(
         tokenize=True,
         add_generation_prompt=add_generation_prompt,
-        enable_thinking=False,
-        reasoning_effort="low",
+        **_thinking_kwargs(tokenizer, row),
     )
     # Only pass tools when the row carries them so tool-free rows render exactly
     # as before (no implicit tools=None keyword to the pinned template).
     if tools is not None:
         template_kwargs["tools"] = tools
     rendered = tokenizer.apply_chat_template(
-        messages,
+        _normalize_chat_messages(messages),
         **template_kwargs,
     )
     if isinstance(rendered, Mapping):
@@ -807,7 +1000,7 @@ def logits_digest(model: Any, encoded: dict[str, Any]) -> str:
     import torch
 
     model.eval()
-    device = next(model.parameters()).device
+    device = torch.device("cuda:0") if torch.cuda.is_available() else next(model.parameters()).device
     input_ids = torch.tensor([encoded["input_ids"]], dtype=torch.long, device=device)
     attention_mask = torch.tensor(
         [encoded["attention_mask"]], dtype=torch.long, device=device
@@ -825,7 +1018,17 @@ def assert_adapter_scope(model: Any) -> None:
     names = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
     if not names:
         raise RuntimeError("adapter created no trainable parameters")
-    forbidden = [name for name in names if ".visual." in name or name.startswith("mtp.")]
+    # The vision tower, MTP head, MoE routers, and hyper-connections must stay
+    # frozen: reject any trainable parameter that names them.
+    forbidden_patterns = (
+        ".visual.",
+        "visual.",
+        ".mtp.",
+        "mtp.",
+        ".mlp.gate.",
+        ".shared_expert_gate.",
+    )
+    forbidden = [name for name in names if any(pattern in name for pattern in forbidden_patterns)]
     if forbidden:
         raise RuntimeError(f"stage-zero adapter targeted non-language weights: {forbidden[:5]}")
     if any("lora_" not in name for name in names):
@@ -982,6 +1185,10 @@ def validate_contract(contract: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("training contract may not mutate live inference")
     if contract.get("execution", {}).get("torchNativeJitDisabled") is not True:
         raise ValueError("training contract must pin the compiler-free PyTorch eager path")
+    model_class = contract.get("recipe", {}).get("modelClass")
+    architecture = contract.get("base", {}).get("architecture")
+    if model_class is not None and architecture is not None and model_class != architecture:
+        raise ValueError("recipe.modelClass must match base.architecture")
     return initialization
 
 
