@@ -41,10 +41,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN sed -i 's|http://|https://|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
 RUN apt-get update \
     && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends gcc libc6-dev linux-libc-dev python3.12-dev \
     && apt-get purge -y \
-        linux-libc-dev \
-        libc6-dev \
-        libc-dev-bin \
         python3-pip \
         python3-wheel \
     && apt-get autoremove -y \
