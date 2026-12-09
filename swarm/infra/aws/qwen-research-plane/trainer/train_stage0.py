@@ -189,6 +189,53 @@ def build_device_map(torch: Any, model_class: Any, snapshot: Path, architecture:
     return device_map or {"": 0}
 
 
+def prepare_base_model_for_training(
+    model: Any,
+    architecture: Any,
+    use_gradient_checkpointing: bool,
+    torch: Any,
+    prepare_model_for_kbit_training: Any,
+) -> Any:
+    """Prepare the quantized base model for LoRA training without fp32-upcasting Qwen4 MoE experts.
+
+    PEFT's `prepare_model_for_kbit_training()` casts every non-`Params4bit` bf16 parameter to
+    fp32. On Qwen4-35B-A3B, the 256 MoE experts are stored as 3D `nn.Parameter` tensors
+    (~60 GiB in bf16) and the N-gram PLE table is ~38 GiB in bf16; upcasting them to fp32
+    doubles memory (+98 GiB) and OOMs 96 GiB GPUs. Keeping frozen Qwen4 base weights in native
+    bfloat16 while freezing them and enabling gradient checkpointing preserves exact numerics
+    and leaves ~30 GiB VRAM headroom for activations and fp32 LoRA states.
+    """
+
+    if architecture != QWEN4_MOE_ARCHITECTURE:
+        return prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+        )
+
+    for param in model.parameters():
+        param.requires_grad = False
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if use_gradient_checkpointing:
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        else:
+            def _make_inputs_require_grad(_module: Any, _inputs: Any, output: Any) -> None:
+                output.requires_grad_(True)
+
+            model.get_input_embeddings().register_forward_hook(_make_inputs_require_grad)
+
+        ckpt_kwargs = {"use_reentrant": False}
+        if hasattr(model, "activation_checkpointing_enable"):
+            model.activation_checkpointing_enable(activation_checkpointing_kwargs=ckpt_kwargs)
+        else:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=ckpt_kwargs)
+
+    return model
+
+
 def normalize_initialization(contract: dict[str, Any]) -> dict[str, Any]:
     """Normalize-or-reject the serialized initialization block before any model work.
 
@@ -521,11 +568,14 @@ def train(
     if not hasattr(model, "model") or not hasattr(model.model, "visual"):
         raise RuntimeError("the complete Qwen multimodal vision tower was not loaded")
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(
+    model = prepare_base_model_for_training(
         model,
+        contract["base"]["architecture"],
         use_gradient_checkpointing=contract["recipe"]["optimization"][
             "gradientCheckpointing"
         ],
+        torch=torch,
+        prepare_model_for_kbit_training=prepare_model_for_kbit_training,
     )
     probe = encoded["holdout"][0]
     base_probe_before = logits_digest(model, probe)

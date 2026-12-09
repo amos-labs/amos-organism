@@ -1160,6 +1160,67 @@ class Qwen4MoeTrainerTests(unittest.TestCase):
             else:
                 sys.modules["transformers"] = prev_tf
 
+    def test_prepare_base_model_for_training_keeps_qwen4_bf16_weights_frozen_without_fp32_upcast(self):
+        import types
+
+        class FakeParam:
+            def __init__(self, dtype):
+                self.dtype = dtype
+                self.requires_grad = True
+                self.cast_calls = []
+
+            @property
+            def data(self):
+                return self
+
+            def to(self, dtype):
+                self.cast_calls.append(dtype)
+                self.dtype = dtype
+                return self
+
+        class FakeModel:
+            def __init__(self):
+                self._params = [FakeParam("bf16"), FakeParam("bf16")]
+                self.input_grads = False
+                self.ckpt_kwargs = None
+
+            def parameters(self):
+                return list(self._params)
+
+            def enable_input_require_grads(self):
+                self.input_grads = True
+
+            def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+                self.ckpt_kwargs = gradient_checkpointing_kwargs
+
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
+        )
+        peft_called = []
+
+        def fake_peft_prep(model, use_gradient_checkpointing=True):
+            peft_called.append(use_gradient_checkpointing)
+            return model
+
+        # Qwen3.5 delegates to PEFT prepare_model_for_kbit_training unchanged
+        m35 = FakeModel()
+        TRAINER.prepare_base_model_for_training(
+            m35, "Qwen3_5ForConditionalGeneration", True, fake_torch, fake_peft_prep
+        )
+        self.assertEqual(peft_called, [True])
+
+        # Qwen4 freezes all weights, does NOT cast bf16 -> fp32, and enables non-reentrant checkpointing
+        peft_called.clear()
+        m4 = FakeModel()
+        TRAINER.prepare_base_model_for_training(
+            m4, "Qwen4MoeForConditionalGeneration", True, fake_torch, fake_peft_prep
+        )
+        self.assertEqual(peft_called, [])
+        self.assertTrue(all(not p.requires_grad for p in m4._params))
+        self.assertTrue(all(p.cast_calls == [] for p in m4._params))
+        self.assertTrue(m4.input_grads)
+        self.assertEqual(m4.ckpt_kwargs, {"use_reentrant": False})
+
 
 if __name__ == "__main__":
     unittest.main()
