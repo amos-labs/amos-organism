@@ -13,7 +13,7 @@ REGION="${AWS_REGION:-us-east-1}"
 RUN_ID="${1:-stage1-qwen4-5090-20261209}"
 CONTRACT_ID="${2:-${RUN_ID}-r32-s20261209}"
 BUCKET="${AMOS_RESEARCH_ARTIFACT_BUCKET:-amos-qwen-research-plane-637423327454-us-east-1}"
-TRAINER_IMAGE_URI="${AMOS_TRAINER_IMAGE_URI:-637423327454.dkr.ecr.us-east-1.amazonaws.com/amos-qwen-research-plane/trainer@sha256:4bf4fbad67a7356c623b11c9cc93fe0174fe89347a43314c9efabcd3e18ad59a}"
+TRAINER_IMAGE_URI="${AMOS_TRAINER_IMAGE_URI:-637423327454.dkr.ecr.us-east-1.amazonaws.com/amos-qwen-research-plane/trainer@sha256:705389dc28c38d7fd519001ab346c933685cb4dff6a77c9c2a46136da938ce25}"
 CONTRACT_PARAM="${AMOS_TRAINER_CONTRACT_PARAMETER:-/amos/amos-qwen-research-plane/trainer/contract-uri}"
 CONTRACT_URI="s3://${BUCKET}/stage1/${RUN_ID}/training-contracts/${CONTRACT_ID}.json"
 OUTPUT_URI="s3://${BUCKET}/stage1/${RUN_ID}/runs/${CONTRACT_ID}"
@@ -82,7 +82,7 @@ docker run \
   --ipc=host \
   --network=bridge \
   --read-only \
-  --tmpfs /tmp:rw,noexec,nosuid,size=16g \
+  --tmpfs /tmp:rw,nosuid,size=16g \
   --env "AMOS_TRAINING_CONTRACT_URI=\$CONTRACT_URI" \
   --env AWS_REGION=${ARTIFACT_REGION} \
   --env AWS_DEFAULT_REGION=${ARTIFACT_REGION} \
