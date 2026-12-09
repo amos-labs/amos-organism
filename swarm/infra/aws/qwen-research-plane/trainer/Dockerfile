@@ -1,8 +1,8 @@
 FROM pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime@sha256:db80a41f8428644cebcb3d75b0b62df334ab6c0e75785951eb25f48bfbd42407 AS builder
 
-ARG TRANSFORMERS_REVISION=3d6c72018870c3a89f3024c1383e0fbc6c2f352a
-ARG PEFT_REVISION=5d602fdbff04c33c1c4de55cda9d4ae1d7cb7e40
-ARG ACCELERATE_REVISION=fd01e35c83d8cc43b88cf0896007716fc5986558
+ARG TRANSFORMERS_REVISION=99072df78023800debf516bf7f37b92ba39ebfeb
+ARG PEFT_REVISION=30f98863b4e64e94651f9bd07734bff88ca47e72
+ARG ACCELERATE_REVISION=bcc1fe6c8a53945effd3987caf6ee2069148ae84
 
 ENV DEBIAN_FRONTEND=noninteractive \
     HF_HUB_DISABLE_TELEMETRY=1 \
@@ -25,7 +25,7 @@ RUN python -m pip install --no-cache-dir \
     "accelerate @ git+https://github.com/huggingface/accelerate.git@${ACCELERATE_REVISION}" \
     bitsandbytes==0.50.1 \
     boto3==1.43.78 \
-    huggingface-hub==1.28.0 \
+    huggingface-hub==2.6.0 \
     safetensors==0.8.0
 
 FROM pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime@sha256:db80a41f8428644cebcb3d75b0b62df334ab6c0e75785951eb25f48bfbd42407
