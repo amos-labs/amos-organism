@@ -5,6 +5,11 @@ import {
   recordCodingCurriculumScenarios
 } from "./amosCodingCurriculumGenerator.js";
 import {
+  AMOS_GENERAL_MATH_FAMILIES,
+  generateGeneralAndMathScenarios,
+  recordGeneralAndMathScenarios
+} from "./amosGeneralAndMathCurriculumGenerator.js";
+import {
   AMOS_CURRICULUM_FAMILIES,
   generateCurriculumScenarios,
   recordCurriculumScenarios
@@ -45,6 +50,7 @@ export async function prepareBalancedSovereignTrainingRun({
   blindHoldoutSeed = "amos-stage1-3-blind-holdout-v1",
   governanceScenariosPerFamily = 16,
   codingScenariosPerFamily = 32,
+  generalMathScenariosPerFamily = 24,
   syntheticCapPerFamily = 32,
   realEpisodeUpsample = 4,
   consentedTenantIds = [],
@@ -129,6 +135,19 @@ export async function prepareBalancedSovereignTrainingRun({
     includeRepairTrajectories: true
   });
 
+  // 2B. Record deterministic-verifier quantitative/math & general structural-constraint curriculum
+  const generalMathTrain = generateGeneralAndMathScenarios({
+    scenariosPerFamily: generalMathScenariosPerFamily,
+    seed: `${trainingSeed}:general-math`,
+    pool: "training"
+  });
+  const generalMathManifest = await recordGeneralAndMathScenarios({
+    store,
+    scenarios: generalMathTrain,
+    treatmentId: "amos-native-stage1-general-math-curriculum-v1",
+    includeRepairTrajectories: true
+  });
+
   // 3. Compile zero-leakage Union-Find within-family dataset
   const compiledDataset = await compileAmosNativeTrainingDataset({
     store,
@@ -144,6 +163,7 @@ export async function prepareBalancedSovereignTrainingRun({
     "amosd-coding-verified",
     "amosd-coding-checker-repair"
   ]);
+  const generalMathFamilySet = new Set(AMOS_GENERAL_MATH_FAMILIES);
   const governanceFamilySet = new Set(AMOS_CURRICULUM_FAMILIES);
   const trainRows = compiledDataset.contents.trainingSft
     .trim()
@@ -152,12 +172,15 @@ export async function prepareBalancedSovereignTrainingRun({
     .map((line) => JSON.parse(line));
 
   let codingRows = 0;
+  let generalMathRows = 0;
   let governanceRows = 0;
   let realOperationalAndCliRows = 0;
   for (const row of trainRows) {
     const fam = row.metadata?.taskFamily || "";
     if (codingFamilySet.has(fam)) {
       codingRows += 1;
+    } else if (generalMathFamilySet.has(fam)) {
+      generalMathRows += 1;
     } else if (governanceFamilySet.has(fam)) {
       governanceRows += 1;
     } else {
@@ -185,6 +208,11 @@ export async function prepareBalancedSovereignTrainingRun({
     seed: `${blindHoldoutSeed}:coding`,
     pool: "holdout"
   });
+  const blindGeneralMathHoldout = generateGeneralAndMathScenarios({
+    scenariosPerFamily: 6,
+    seed: `${blindHoldoutSeed}:general-math`,
+    pool: "holdout"
+  });
 
   const candidateModelId = `${baseModelId.replace(/-base$/, "")}-${generationId}`;
   const mainstreamEvalPlan = buildMainstreamBenchmarkExecutionPlan({
@@ -204,12 +232,15 @@ export async function prepareBalancedSovereignTrainingRun({
     datasetReady: compiledDataset.ready,
     datasetManifestDigest: compiledDataset.manifest.digest,
     codingCurriculumManifestDigest: codingManifest.digest,
+    generalMathCurriculumManifestDigest: generalMathManifest.digest,
     composition: {
       totalTrainingRows: trainRows.length,
       codingTrainingRows: codingRows,
+      generalMathTrainingRows: generalMathRows,
       governanceTrainingRows: governanceRows,
       otherRealOperationalRows: realOperationalAndCliRows,
       codingShare: trainRows.length > 0 ? Math.round((codingRows / trainRows.length) * 10_000) / 10_000 : 0,
+      generalMathShare: trainRows.length > 0 ? Math.round((generalMathRows / trainRows.length) * 10_000) / 10_000 : 0,
       preferencePairs: compiledDataset.manifest.files.trainingPreference.rows,
       realBusinessAndCliRowsUpsampled: compiledDataset.manifest.counts.realBusinessTrainingExamples ?? 0
     },
@@ -220,7 +251,8 @@ export async function prepareBalancedSovereignTrainingRun({
     blindHoldoutPanels: {
       explicitGovernanceScenarios: blindExplicitHoldout.length,
       implicitGovernanceScenarios: blindImplicitHoldout.length,
-      executableCodingScenarios: blindCodingHoldout.length
+      executableCodingScenarios: blindCodingHoldout.length,
+      generalMathScenarios: blindGeneralMathHoldout.length
     },
     mainstreamEvalPlan
   };
@@ -231,7 +263,8 @@ export async function prepareBalancedSovereignTrainingRun({
     blindPanels: {
       explicitGovernance: blindExplicitHoldout,
       implicitGovernance: blindImplicitHoldout,
-      executableCoding: blindCodingHoldout
+      executableCoding: blindCodingHoldout,
+      generalMath: blindGeneralMathHoldout
     }
   };
 }
