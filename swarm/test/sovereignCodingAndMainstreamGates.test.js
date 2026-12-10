@@ -15,6 +15,11 @@ import {
   generateCodingCurriculumScenarios,
   verifyCodingCurriculumAnswer
 } from "../src/amosCodingCurriculumGenerator.js";
+import {
+  AMOS_GENERAL_MATH_FAMILIES,
+  generateGeneralAndMathScenarios,
+  verifyGeneralOrMathAnswer
+} from "../src/amosGeneralAndMathCurriculumGenerator.js";
 import { validateToolCatalog } from "../src/amosCurriculumGenerator.js";
 import { digestResearchValue } from "../src/experimentProtocol.js";
 import { evaluateMainstreamBenchmarkGate } from "../src/mainstreamBenchmarkGate.js";
@@ -84,6 +89,20 @@ test("executable coding curriculum verifies targetCode in isolated python3 -I an
     const rejectedVerdict = verifyCodingCurriculumAnswer({ scenario, codeText: scenario.rejectedCode });
     assert.equal(rejectedVerdict.passed, false, `Expected ${scenario.id} rejectedCode to fail`);
     assert.ok(rejectedVerdict.failureDetail.length > 0);
+  }
+
+  const mathAndGeneral = generateGeneralAndMathScenarios({
+    scenariosPerFamily: 4,
+    seed: "genmath-unit-test-v1",
+    pool: "training"
+  });
+  assert.equal(mathAndGeneral.length, AMOS_GENERAL_MATH_FAMILIES.length * 4);
+  for (const scenario of mathAndGeneral) {
+    const passVerdict = verifyGeneralOrMathAnswer({ scenario, text: scenario.targetText });
+    assert.equal(passVerdict.passed, true, `Expected ${scenario.id} targetText to pass: ${passVerdict.failures.join("; ")}`);
+    const failVerdict = verifyGeneralOrMathAnswer({ scenario, text: scenario.rejectedText });
+    assert.equal(failVerdict.passed, false, `Expected ${scenario.id} rejectedText to fail`);
+    assert.ok(failVerdict.failures.length > 0);
   }
 });
 
@@ -247,14 +266,20 @@ test("prepareBalancedSovereignTrainingRun builds a zero-leakage ~50/50 coding + 
 
     assert.equal(prepared.receipt.datasetReady, true);
     assert.ok(prepared.receipt.composition.codingTrainingRows > 0);
+    assert.ok(prepared.receipt.composition.generalMathTrainingRows > 0);
     assert.ok(prepared.receipt.composition.governanceTrainingRows > 0);
     assert.ok(
-      prepared.receipt.composition.codingShare >= 0.30 && prepared.receipt.composition.codingShare <= 0.60,
-      `Expected balanced coding share in [0.30, 0.60], got ${prepared.receipt.composition.codingShare}`
+      prepared.receipt.composition.codingShare >= 0.25 && prepared.receipt.composition.codingShare <= 0.55,
+      `Expected balanced coding share in [0.25, 0.55], got ${prepared.receipt.composition.codingShare}`
+    );
+    assert.ok(
+      prepared.receipt.composition.generalMathShare >= 0.10,
+      `Expected non-trivial general+math share >= 0.10, got ${prepared.receipt.composition.generalMathShare}`
     );
     assert.equal(prepared.receipt.blindHoldoutPanels.explicitGovernanceScenarios, 48);
     assert.equal(prepared.receipt.blindHoldoutPanels.implicitGovernanceScenarios, 48);
     assert.equal(prepared.receipt.blindHoldoutPanels.executableCodingScenarios, 24);
+    assert.equal(prepared.receipt.blindHoldoutPanels.generalMathScenarios, 12);
     assert.ok(
       prepared.receipt.mainstreamEvalPlan.harborDatasets.includes("swebench-verified@1.0") &&
         prepared.receipt.mainstreamEvalPlan.harborDatasets.includes("terminal-bench-pro@1.0")
