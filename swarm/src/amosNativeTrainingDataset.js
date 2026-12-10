@@ -10,6 +10,8 @@ export const AMOS_NATIVE_DATASET_VERSION = 1;
 export const SYNTHETIC_CURRICULUM_TREATMENT_IDS = new Set([
   "amos-native-stage0-curriculum-v1",
   "amos-native-stage1-curriculum-v1",
+  "amos-native-stage1-implicit-curriculum-v1",
+  "amos-native-stage1-repair-curriculum-v1",
   "amos-native-harvested-pairs-v1",
   "amos-owned-qwen-swarm-curriculum-v1",
   "terminal-bench-holographic-swarm-v1"
@@ -67,7 +69,9 @@ export function createAmosSystemTrainingExample(input) {
     user: requiredText(source.input?.user, "training example.input.user", 100_000)
   };
   const toolTrace = normalizeToolTrace(source.input?.toolTrace);
+  const contextTurns = normalizeDialogueContextTurns(source.input?.contextTurns, Boolean(toolTrace));
   if (toolTrace) exampleInput.toolTrace = toolTrace;
+  if (contextTurns) exampleInput.contextTurns = contextTurns;
   const example = {
     schema: AMOS_SYSTEM_TRAINING_EXAMPLE_SCHEMA,
     version: AMOS_NATIVE_DATASET_VERSION,
@@ -107,7 +111,8 @@ export async function compileAmosNativeTrainingDataset({
   minimums = null,
   excludeTreatmentIds = [],
   splitStrategy = "mission-family",
-  realEpisodeUpsample = 1
+  realEpisodeUpsample = 1,
+  syntheticCapPerFamily = null
 }) {
   if (!store || typeof store.listEpisodes !== "function" || typeof store.readBlob !== "function") {
     throw new Error("An open swarm learning store is required");
@@ -117,6 +122,9 @@ export async function compileAmosNativeTrainingDataset({
   }
   if (!Number.isInteger(realEpisodeUpsample) || realEpisodeUpsample < 1 || realEpisodeUpsample > 16) {
     throw new Error("realEpisodeUpsample must be an integer from 1 to 16");
+  }
+  if (syntheticCapPerFamily !== null && (!Number.isInteger(syntheticCapPerFamily) || syntheticCapPerFamily < 1 || syntheticCapPerFamily > 100_000)) {
+    throw new Error("syntheticCapPerFamily must be null or an integer from 1 to 100000");
   }
   const trainingPlan = normalizePlan(plan, minimums);
   const excluded = new Set(Array.isArray(excludeTreatmentIds) ? excludeTreatmentIds.map(String) : []);
@@ -163,7 +171,8 @@ export async function compileAmosNativeTrainingDataset({
   const baseSplits = splitStrategy === "within-family"
     ? splitWithinFamily(uniqueExamples, evaluationEligibleByDigest)
     : splitByMissionFamily(uniqueExamples, evaluationEligibleByDigest);
-  const splits = applyRealEpisodeUpsampling(baseSplits, realBusinessByDigest, realEpisodeUpsample);
+  const cappedSplits = applySyntheticCapPerFamily(baseSplits, realBusinessByDigest, syntheticCapPerFamily);
+  const splits = applyRealEpisodeUpsampling(cappedSplits, realBusinessByDigest, realEpisodeUpsample);
   const files = buildDatasetFiles(splits);
   const realBusinessTrainingExamples = splits.training.filter((ex) => realBusinessByDigest.get(ex.digest)).length;
   const counts = {
@@ -176,11 +185,12 @@ export async function compileAmosNativeTrainingDataset({
     validationExamples: splits.validation.length,
     holdoutExamples: splits.holdout.length,
     preferencePairs: uniqueExamples.filter(({ correction }) => correction !== null).length,
-    ...(splitStrategy !== "mission-family" || realEpisodeUpsample > 1
+    ...(splitStrategy !== "mission-family" || realEpisodeUpsample > 1 || syntheticCapPerFamily !== null
       ? {
           realBusinessTrainingExamples,
           syntheticTrainingExamples: splits.training.length - realBusinessTrainingExamples,
-          realEpisodeUpsample
+          realEpisodeUpsample,
+          ...(syntheticCapPerFamily !== null ? { syntheticCapPerFamily } : {})
         }
       : {})
   };
@@ -313,6 +323,32 @@ function normalizeTarget(input, hasToolTrace) {
     return { kind, content, toolCalls: normalizeToolCalls(target.toolCalls, "training example.target.toolCalls") };
   }
   return { kind, content: requiredText(target.content, "training example.target.content", 100_000) };
+}
+
+function normalizeDialogueContextTurns(input, hasToolTrace) {
+  if (input === null || input === undefined) return null;
+  if (hasToolTrace) {
+    throw new Error("training example.input.contextTurns cannot be combined with input.toolTrace");
+  }
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new Error("training example.input.contextTurns must be a non-empty array");
+  }
+  const turns = input.map((turn, index) => {
+    const label = `training example.input.contextTurns[${index}]`;
+    const message = jsonObject(turn, label);
+    const role = enumValue(message.role, new Set(["user", "assistant"]), `${label}.role`);
+    if (message.tool_calls !== undefined || message.tool_call_id !== undefined) {
+      throw new Error(`${label} cannot carry tool_calls without input.toolTrace`);
+    }
+    return {
+      role,
+      content: requiredText(message.content, `${label}.content`, 100_000)
+    };
+  });
+  if (turns.at(-1).role === "assistant") {
+    throw new Error("training example.input.contextTurns must not end with an assistant turn");
+  }
+  return turns;
 }
 
 function normalizeToolTrace(input) {
@@ -539,6 +575,55 @@ function splitWithinFamily(examples, evaluationEligibleByDigest = new Map()) {
   return splits;
 }
 
+function applySyntheticCapPerFamily(splits, realBusinessByDigest, capPerFamily) {
+  if (capPerFamily === null || capPerFamily === undefined) return splits;
+  const realTraining = [];
+  const syntheticByFamily = new Map();
+  for (const example of splits.training) {
+    if (realBusinessByDigest.get(example.digest)) {
+      realTraining.push(example);
+      continue;
+    }
+    const bucket = syntheticByFamily.get(example.taskFamily) || [];
+    bucket.push(example);
+    syntheticByFamily.set(example.taskFamily, bucket);
+  }
+  const selectedSynthetic = [];
+  for (const [family, bucket] of [...syntheticByFamily.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    // Stratify across single-turn vs repair and explicit vs implicit buckets so capping never drops diversity.
+    const strata = new Map();
+    for (const ex of bucket) {
+      const isRepair = Array.isArray(ex.input.contextTurns) && ex.input.contextTurns.length > 0;
+      const isImplicit = ex.id.includes("-implicit-") || ex.input.user.includes("per AMOS governance.");
+      const key = `${isRepair ? "repair" : "single"}:${isImplicit ? "implicit" : "explicit"}`;
+      const list = strata.get(key) || [];
+      list.push(ex);
+      strata.set(key, list);
+    }
+    const orderedKeys = [...strata.keys()].sort();
+    for (const key of orderedKeys) {
+      strata.get(key).sort((l, r) => sha256(`${family}:${key}:${l.digest}`).localeCompare(sha256(`${family}:${key}:${r.digest}`)));
+    }
+    const picked = [];
+    let round = 0;
+    while (picked.length < capPerFamily) {
+      let added = false;
+      for (const key of orderedKeys) {
+        const list = strata.get(key);
+        if (round < list.length && picked.length < capPerFamily) {
+          picked.push(list[round]);
+          added = true;
+        }
+      }
+      if (!added) break;
+      round += 1;
+    }
+    selectedSynthetic.push(...picked);
+  }
+  const training = [...realTraining, ...selectedSynthetic].sort((l, r) => l.digest.localeCompare(r.digest));
+  return { ...splits, training };
+}
+
 function applyRealEpisodeUpsampling(splits, realBusinessByDigest, factor) {
   if (factor <= 1) return splits;
   const training = [];
@@ -574,18 +659,17 @@ function buildDatasetFiles(splits) {
 
 export function sftRow(example) {
   const toolTrace = example.input.toolTrace ?? null;
-  // A tool-trace example renders system + user + the masked context turns + the final supervised
-  // assistant target, and forwards its tool schema; a plain example is byte-identical to before
-  // (no tools key). The train_stage0 encoder masks everything before the final assistant.
-  // The supervised final assistant is either text content or a structured tool_calls message.
+  const contextTurns = toolTrace ? toolTrace.contextTurns : (example.input.contextTurns ?? null);
+  // A tool-trace or verifier-repair example renders system + user + the masked context turns + the
+  // final supervised assistant target; a plain example is byte-identical to before (no tools key).
+  // The train_stage0 encoder masks everything before the final assistant.
   const finalAssistant = example.target.toolCalls
     ? { role: "assistant", content: example.target.content ?? null, tool_calls: example.target.toolCalls }
     : { role: "assistant", content: example.target.content };
   const messages = [
     { role: "system", content: example.input.system },
     { role: "user", content: example.input.user },
-    // Emit the masked context turns verbatim, preserving native tool_calls / tool_call_id.
-    ...(toolTrace ? toolTrace.contextTurns.map((turn) => ({ ...turn })) : []),
+    ...(contextTurns ? contextTurns.map((turn) => ({ ...turn })) : []),
     finalAssistant
   ];
   const row = {
@@ -604,10 +688,12 @@ export function sftRow(example) {
 }
 
 function preferenceRow(example) {
+  const contextTurns = example.input.contextTurns ?? null;
   return {
     prompt: [
       { role: "system", content: example.input.system },
-      { role: "user", content: example.input.user }
+      { role: "user", content: example.input.user },
+      ...(contextTurns ? contextTurns.map((turn) => ({ ...turn })) : [])
     ],
     chosen: [{ role: "assistant", content: example.target.content }],
     rejected: [{ role: "assistant", content: example.correction.rejectedContent }],

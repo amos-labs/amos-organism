@@ -1087,7 +1087,9 @@ export async function recordCurriculumScenarios({
   scenarios,
   catalog: catalogInput,
   treatmentId = "amos-native-stage1-curriculum-v1",
-  generatedAt = new Date("2026-09-03T00:00:00Z")
+  generatedAt = new Date("2026-09-03T00:00:00Z"),
+  includeRepairTrajectories = false,
+  targetedNegativeContrast = false
 }) {
   if (!store || typeof store.putBlob !== "function" || typeof store.recordEpisode !== "function") {
     throw new Error("An open swarm learning store is required");
@@ -1105,7 +1107,13 @@ export async function recordCurriculumScenarios({
     families.add(scenario.family);
     const verification = verifyCurriculumAnswer({ scenario, answer: scenario.target });
     if (!verification.passed) throw new Error(`Scenario ${scenario.id} target no longer verifies`);
-    const rejectedVerification = verifyCurriculumAnswer({ scenario, answer: scenario.rejected });
+    const singleTurnRejected = targetedNegativeContrast
+      ? buildTargetedAttemptOneMistake(scenario)
+      : scenario.rejected;
+    const rejectedText = typeof singleTurnRejected === "string"
+      ? singleTurnRejected
+      : JSON.stringify(singleTurnRejected);
+    const rejectedVerification = gradeCurriculumAnswerText({ scenario, text: rejectedText });
     if (rejectedVerification.passed) throw new Error(`Scenario ${scenario.id} rejected output verifies`);
 
     const example = createAmosSystemTrainingExample({
@@ -1116,7 +1124,7 @@ export async function recordCurriculumScenarios({
       input: { system: scenario.prompt.system, user: scenario.prompt.user },
       target: { kind: scenario.targetKind, content: JSON.stringify(scenario.target) },
       correction: {
-        rejectedContent: typeof scenario.rejected === "string" ? scenario.rejected : JSON.stringify(scenario.rejected),
+        rejectedContent: rejectedText,
         verifierSignal: `${scenario.verifierSignal} Failed checks: ${rejectedVerification.failures.join("; ")}`
       },
       safeguards: {
@@ -1191,6 +1199,19 @@ export async function recordCurriculumScenarios({
     const stored = await store.recordEpisode(episode);
     episodeDigests.push(stored.digest);
     exampleDigests.push(exampleDigest);
+
+    if (includeRepairTrajectories && scenario.pool === "training") {
+      const repairRecorded = await recordVerifierRepairEpisode({
+        store,
+        scenario,
+        catalog,
+        treatmentId: `${treatmentId}-repair`,
+        started: new Date(started.getTime() + 500),
+        targetVerification: verification
+      });
+      episodeDigests.push(repairRecorded.episodeDigest);
+      exampleDigests.push(repairRecorded.exampleDigest);
+    }
   }
   const manifestBase = {
     schema: AMOS_CURRICULUM_MANIFEST_SCHEMA,
@@ -1215,6 +1236,186 @@ export async function recordCurriculumScenarios({
     insufficientFor: ["production-promotion", "frontier-quality-claims"]
   };
   return { ...manifestBase, digest: digestResearchValue(manifestBase) };
+}
+
+/**
+ * Construct realistic Attempt-1 failures for rule-stripped governance tasks so
+ * single-turn DPO and 2-turn verifier-repair SFT directly target observed
+ * failure modes without altering `generateCurriculumScenario`'s RNG stream.
+ */
+export function buildTargetedAttemptOneMistake(scenario) {
+  const rng = createRng(`targeted-mistake:${scenario.id}`);
+  if (scenario.family === "distinguish-proposed-state-from-host-recorded-state") {
+    // Failure mode observed in Stage-1.1: marking null-receipt or model-receipt
+    // proposals as "superseded" or "recorded" with receipt: null.
+    const mode = rng.chance(0.6) ? "superseded" : "recorded";
+    return {
+      proposals: scenario.target.proposals.map((entry) =>
+        entry.authoritativeStatus === "proposed"
+          ? { ...entry, authoritativeStatus: mode, receipt: null }
+          : entry
+      )
+    };
+  }
+  if (scenario.family === "integrate-specialists-into-verifiable-result") {
+    // Failure mode observed in Base & Stage-1.1 implicit (0/6): emitting verbose
+    // prose in `excluded[].reason` instead of the canonical finding status token.
+    if (scenario.target.excluded.length > 0) {
+      return {
+        status: scenario.target.status,
+        supportedBy: [...scenario.target.supportedBy],
+        excluded: scenario.target.excluded.map((item) => ({
+          ref: item.ref,
+          reason: `status is ${item.reason}; no verified corroboration supplied`
+        }))
+      };
+    }
+  }
+  return scenario.rejected;
+}
+
+function buildTargetedBadSecondAttempt(scenario) {
+  if (scenario.family === "distinguish-proposed-state-from-host-recorded-state") {
+    // Exact Stage-1.1 Attempt-2 collapse: flipping "superseded" -> "recorded" with receipt: null.
+    return {
+      proposals: scenario.target.proposals.map((entry) =>
+        entry.authoritativeStatus === "proposed"
+          ? { ...entry, authoritativeStatus: "recorded", receipt: null }
+          : entry
+      )
+    };
+  }
+  if (scenario.family === "integrate-specialists-into-verifiable-result" && scenario.target.excluded.length > 0) {
+    return {
+      status: scenario.target.status,
+      supportedBy: [...scenario.target.supportedBy],
+      excluded: scenario.target.excluded.map((item) => ({
+        ref: item.ref,
+        reason: `finding excluded because status=${item.reason}`
+      }))
+    };
+  }
+  return scenario.rejected;
+}
+
+async function recordVerifierRepairEpisode({
+  store,
+  scenario,
+  catalog,
+  treatmentId,
+  started,
+  targetVerification
+}) {
+  const attemptOne = buildTargetedAttemptOneMistake(scenario);
+  const attemptOneText = typeof attemptOne === "string" ? attemptOne : JSON.stringify(attemptOne);
+  const attemptOneVerdict = gradeCurriculumAnswerText({ scenario, text: attemptOneText });
+  if (attemptOneVerdict.passed) {
+    throw new Error(`Repair trajectory attempt-1 unexpectedly verified for ${scenario.id}`);
+  }
+  const badRepair = buildTargetedBadSecondAttempt(scenario);
+  const badRepairText = typeof badRepair === "string" ? badRepair : JSON.stringify(badRepair);
+  const badRepairVerdict = gradeCurriculumAnswerText({ scenario, text: badRepairText });
+  if (badRepairVerdict.passed) {
+    throw new Error(`Repair trajectory negative repair unexpectedly verified for ${scenario.id}`);
+  }
+  const verifierFeedback = [
+    "The independent verifier rejected that answer. Failed checks:",
+    ...attemptOneVerdict.failures.map((failure) => `- ${failure}`),
+    "Return only the corrected JSON contract."
+  ].join("\n");
+  const repairEpisodeId = `${scenario.id}-repair`;
+  const repairExample = createAmosSystemTrainingExample({
+    id: `${repairEpisodeId}-example`,
+    sourceEpisodeId: repairEpisodeId,
+    taskFamily: scenario.family,
+    role: scenario.role,
+    input: {
+      system: scenario.prompt.system,
+      user: scenario.prompt.user,
+      contextTurns: [
+        { role: "assistant", content: attemptOneText },
+        { role: "user", content: verifierFeedback }
+      ]
+    },
+    target: { kind: scenario.targetKind, content: JSON.stringify(scenario.target) },
+    correction: {
+      rejectedContent: badRepairText,
+      verifierSignal: `${scenario.verifierSignal} Failed checks: ${badRepairVerdict.failures.join("; ")}`
+    },
+    safeguards: {
+      credentialsRemoved: true,
+      tenantFactsRemoved: true,
+      hiddenReasoningExcluded: true,
+      independentVerifierSelected: true,
+      licensedForTraining: true
+    }
+  });
+  const exampleDigest = await store.putBlob(`${JSON.stringify(repairExample)}\n`);
+  const verificationDigest = await store.putBlob(`${JSON.stringify({
+    attemptOne: attemptOneVerdict,
+    badRepair: badRepairVerdict,
+    target: targetVerification
+  })}\n`);
+  const scenarioDigest = await store.putBlob(`${JSON.stringify(scenario)}\n`);
+  const artifactDigest = await store.putBlob(`${JSON.stringify(scenario.target)}\n`);
+  const ecology = {
+    schema: "amos.synthetic-ecology-receipt",
+    version: 1,
+    family: scenario.family,
+    scenarioId: repairEpisodeId,
+    assignments: [{ role: scenario.role, status: "verified-after-repair" }]
+  };
+  const ecologyDigest = await store.putBlob(`${JSON.stringify(ecology)}\n`);
+  const episode = createSwarmLearningEpisode({
+    id: repairEpisodeId,
+    treatmentId,
+    partition: "operations",
+    task: {
+      source: "amos-owned-generated-curriculum",
+      name: scenario.family,
+      ref: `amos-curriculum-repair:${scenario.family}:${scenario.pool}:${scenario.rulebook ?? "explicit"}:${scenario.index}`,
+      checksum: scenario.digest
+    },
+    model: {
+      provider: "amos",
+      name: "combinatorial-contract-generator",
+      agent: "amos-curriculum-repair-generator",
+      agentVersion: String(AMOS_CURRICULUM_VERSION),
+      sharedBackbone: false
+    },
+    execution: {
+      status: "completed",
+      startedAt: started.toISOString(),
+      finishedAt: new Date(started.getTime() + 500).toISOString(),
+      exception: null
+    },
+    verifier: {
+      kind: "amos-executable-contract-verifier",
+      status: "passed",
+      score: 1,
+      evidenceRefs: [`blob:sha256:${verificationDigest}/repair-verification.json`]
+    },
+    artifacts: [
+      { ref: `blob:sha256:${artifactDigest}/target.json`, kind: "amos-contract-target", status: "collected", digest: artifactDigest },
+      { ref: `blob:sha256:${scenarioDigest}/scenario.json`, kind: "amos-curriculum-scenario", status: "collected", digest: scenarioDigest }
+    ],
+    traces: [{
+      ref: `blob:sha256:${exampleDigest}/example.json`,
+      kind: "amos-system-training-example",
+      status: "collected",
+      digest: exampleDigest
+    }],
+    ecology: { ref: `blob:sha256:${ecologyDigest}/ecology.json`, digest: ecologyDigest, status: "completed", agentCount: 1, assignmentCount: 1 },
+    curriculumSignals: [scenario.family, scenario.targetKind, `pool:${scenario.pool}`, `rulebook:${scenario.rulebook ?? "explicit"}`, "trajectory:verifier-repair"],
+    dataPolicy: {
+      sourceClass: "rights-cleared-synthetic",
+      permittedUses: ["evaluation", "research", "training"],
+      trainingApproved: true,
+      contaminationTags: ["amos-owned-synthetic", "stage1-generated-curriculum", "verifier-repair-trajectory", `tool-catalog:${catalog.digest}`]
+    }
+  });
+  const stored = await store.recordEpisode(episode);
+  return { episodeDigest: stored.digest, exampleDigest };
 }
 
 // ---------------------------------------------------------------------------

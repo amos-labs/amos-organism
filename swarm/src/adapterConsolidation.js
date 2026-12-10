@@ -37,8 +37,10 @@ export function planAdapterConsolidation({
   seeds = [20260903, 20260904, 20260905],
   epochs = 3,
   learningRate = 0.0001,
+  weightDecay = 0,
   maximumSequenceTokens = 4096,
   initialization = { mode: "fresh" },
+  preferenceOptimization = null,
   generatedAt = new Date()
 }) {
   const prefix = requiredId(idPrefix, "idPrefix");
@@ -70,8 +72,10 @@ export function planAdapterConsolidation({
         rank,
         epochs,
         learningRate,
+        weightDecay,
         maximumSequenceTokens,
-        initialization
+        initialization,
+        preferenceOptimization
       });
       jobs.push({
         contractId: id,

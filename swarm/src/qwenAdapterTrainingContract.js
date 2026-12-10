@@ -12,6 +12,50 @@ const SHA256 = /^[a-f0-9]{64}$/;
 const GIT_SHA = /^[a-f0-9]{40}$/;
 const IMMUTABLE_IMAGE = /@sha256:[a-f0-9]{64}$/;
 const S3_URI = /^s3:\/\/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](?:\/[A-Za-z0-9!_.*'()/-]+)?$/;
+export const SUPPORTED_TRAINING_ARCHITECTURES = Object.freeze([
+  "Qwen3_5ForConditionalGeneration",
+  "Qwen4MoeForConditionalGeneration"
+]);
+const QWEN4_MOE_TARGET_MODULES = Object.freeze([
+  "q_proj",
+  "k_proj",
+  "v_proj",
+  "o_proj",
+  "index_qk_proj",
+  "gate_proj",
+  "up_proj",
+  "down_proj",
+  "in_proj_qkv",
+  "in_proj_z",
+  "in_proj_b",
+  "in_proj_a",
+  "out_proj"
+]);
+const QWEN35_TARGET_MODULES = Object.freeze([
+  "q_proj",
+  "k_proj",
+  "v_proj",
+  "o_proj",
+  "gate_proj",
+  "up_proj",
+  "down_proj",
+  "in_proj_qkv",
+  "in_proj_z",
+  "in_proj_b",
+  "in_proj_a",
+  "out_proj"
+]);
+
+function adapterTargetModules(architecture) {
+  if (architecture === "Qwen4MoeForConditionalGeneration") {
+    return [...QWEN4_MOE_TARGET_MODULES];
+  }
+  if (architecture === "Qwen3_5ForConditionalGeneration") {
+    return [...QWEN35_TARGET_MODULES];
+  }
+  throw new Error(`unsupported checkpoint architecture: ${architecture}`);
+}
+
 const REQUIRED_SAFEGUARDS = Object.freeze([
   "publicBenchmarksExcluded",
   "trainingApprovalRequired",
@@ -84,7 +128,7 @@ export function createQwenAdapterStageZeroContract({
       stage: 0,
       method: "qlora-micro-overfit",
       seed: trainingSeed,
-      modelClass: "Qwen3_5ForConditionalGeneration",
+      modelClass: normalizedCheckpoint.architecture,
       textOnlyExamples: true,
       includeVisionTowerInAdapter: false,
       quantization: {
@@ -99,20 +143,7 @@ export function createQwenAdapterStageZeroContract({
         alpha: 32,
         dropout: 0,
         bias: "none",
-        targetModules: [
-          "q_proj",
-          "k_proj",
-          "v_proj",
-          "o_proj",
-          "gate_proj",
-          "up_proj",
-          "down_proj",
-          "in_proj_qkv",
-          "in_proj_z",
-          "in_proj_b",
-          "in_proj_a",
-          "out_proj"
-        ]
+        targetModules: adapterTargetModules(normalizedCheckpoint.architecture)
       },
       optimization: {
         epochs: 10,
@@ -169,8 +200,10 @@ export function createQwenAdapterStageOneContract({
   rank = 32,
   epochs = 3,
   learningRate = 0.0001,
+  weightDecay = 0,
   maximumSequenceTokens = 4096,
-  initialization = { mode: "fresh" }
+  initialization = { mode: "fresh" },
+  preferenceOptimization = null
 }) {
   const normalizedPlan = validatePlan(plan);
   const stageOne = normalizedPlan.trainingLadder.find(({ stage }) => stage === 1);
@@ -183,6 +216,7 @@ export function createQwenAdapterStageOneContract({
   const normalizedDataset = validateStageOneDataset(datasetManifest, normalizedPlan);
   const normalizedCheckpoint = validateCheckpoint(checkpoint, normalizedPlan);
   const normalizedInitialization = validateStageOneInitialization(initialization, { rank });
+  const normalizedPreference = normalizePreferenceOptimization(preferenceOptimization, normalizedDataset);
   const trainingSeed = integer(seed, "seed", 0, 2 ** 31 - 1);
   const contractBase = {
     schema: QWEN_ADAPTER_TRAINING_CONTRACT_SCHEMA,
@@ -203,6 +237,9 @@ export function createQwenAdapterStageOneContract({
       trainingFile: fileReference(normalizedDataset.files.trainingSft),
       validationFile: fileReference(normalizedDataset.files.validationSft),
       holdoutFile: fileReference(normalizedDataset.files.holdoutSft),
+      ...(normalizedPreference
+        ? { preferenceTrainingFile: fileReference(normalizedDataset.files.trainingPreference) }
+        : {}),
       safeguards: structuredClone(normalizedDataset.safeguards),
       counts: structuredClone(normalizedDataset.counts)
     },
@@ -211,7 +248,7 @@ export function createQwenAdapterStageOneContract({
       stage: 1,
       method: "qlora-sft",
       seed: trainingSeed,
-      modelClass: "Qwen3_5ForConditionalGeneration",
+      modelClass: normalizedCheckpoint.architecture,
       textOnlyExamples: true,
       includeVisionTowerInAdapter: false,
       initialization: normalizedInitialization,
@@ -222,22 +259,20 @@ export function createQwenAdapterStageOneContract({
         alpha: rank * 2,
         dropout: 0.05,
         bias: "none",
-        targetModules: [
-          "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
-          "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"
-        ]
+        targetModules: adapterTargetModules(normalizedCheckpoint.architecture)
       },
       optimization: {
         epochs: integer(epochs, "epochs", 1, 20),
         microBatchSize: 1,
         gradientAccumulationSteps: 8,
         learningRate: positiveNumber(learningRate, "learningRate", 1e-6, 1e-3),
-        weightDecay: 0,
+        weightDecay: boundedNumber(weightDecay, "weightDecay", 0, 0.2),
         maximumSequenceTokens: integer(maximumSequenceTokens, "maximumSequenceTokens", 512, 32_768),
         gradientCheckpointing: true,
         loss: "assistant-tokens-only",
         evaluateValidationEveryEpoch: true
-      }
+      },
+      ...(normalizedPreference ? { preferenceOptimization: normalizedPreference } : {})
     },
     selection: {
       by: "validation-independent-verifier-pass-rate",
@@ -280,6 +315,41 @@ export function createQwenAdapterStageOneContract({
   return { ...contractBase, digest: digestResearchValue(contractBase) };
 }
 
+function assertSupportedModelClass(contract) {
+  const modelClass = contract.recipe?.modelClass;
+  if (!SUPPORTED_TRAINING_ARCHITECTURES.includes(modelClass)) {
+    throw new Error(`recipe.modelClass must be one of ${SUPPORTED_TRAINING_ARCHITECTURES.join(", ")}`);
+  }
+  if (contract.base?.architecture && contract.base.architecture !== modelClass) {
+    throw new Error(`recipe.modelClass ${modelClass} does not match base.architecture ${contract.base.architecture}`);
+  }
+}
+
+export function normalizePreferenceOptimization(input, normalizedDataset = null) {
+  if (input === null || input === undefined) return null;
+  const pref = jsonObject(input, "preferenceOptimization");
+  const method = requiredText(pref.method, "preferenceOptimization.method", 40);
+  if (method !== "anchored-dpo") {
+    throw new Error('preferenceOptimization.method must be "anchored-dpo"');
+  }
+  const normalized = {
+    method,
+    epochs: integer(pref.epochs ?? 1, "preferenceOptimization.epochs", 1, 5),
+    beta: positiveNumber(pref.beta ?? 0.1, "preferenceOptimization.beta", 0.01, 2.0),
+    anchorWeight: boundedNumber(pref.anchorWeight ?? 0.25, "preferenceOptimization.anchorWeight", 0, 2.0),
+    learningRate: positiveNumber(pref.learningRate ?? 0.00002, "preferenceOptimization.learningRate", 1e-7, 5e-4),
+    microBatchSize: integer(pref.microBatchSize ?? 1, "preferenceOptimization.microBatchSize", 1, 8),
+    gradientAccumulationSteps: integer(pref.gradientAccumulationSteps ?? 8, "preferenceOptimization.gradientAccumulationSteps", 1, 64)
+  };
+  if (normalizedDataset) {
+    const prefFile = normalizedDataset.files?.trainingPreference;
+    if (!prefFile || !Number.isInteger(prefFile.rows) || prefFile.rows < 1 || !SHA256.test(String(prefFile.sha256 || ""))) {
+      throw new Error("preferenceOptimization requires a non-empty trainingPreference file in the dataset manifest");
+    }
+  }
+  return normalized;
+}
+
 export function validateQwenAdapterStageOneContract(input) {
   const contract = jsonObject(input, "training contract");
   if (contract.schema !== QWEN_ADAPTER_TRAINING_CONTRACT_SCHEMA ||
@@ -298,8 +368,18 @@ export function validateQwenAdapterStageOneContract(input) {
   if (contract.recipe?.stage !== 1 || contract.recipe?.method !== "qlora-sft") {
     throw new Error("training contract must be stage-one QLoRA supervised fine-tuning");
   }
+  assertSupportedModelClass(contract);
   if (contract.recipe?.optimization?.loss !== "assistant-tokens-only") {
     throw new Error("stage-one training must mask every non-assistant target token");
+  }
+  if (contract.recipe?.preferenceOptimization !== undefined) {
+    normalizePreferenceOptimization(contract.recipe.preferenceOptimization);
+    const prefFile = contract.dataset?.preferenceTrainingFile;
+    if (!prefFile || !Number.isInteger(prefFile.rows) || prefFile.rows < 1 || !SHA256.test(String(prefFile.sha256 || ""))) {
+      throw new Error("preferenceOptimization contract requires a hash-bound dataset.preferenceTrainingFile");
+    }
+  } else if (contract.dataset?.preferenceTrainingFile !== undefined) {
+    throw new Error("dataset.preferenceTrainingFile is only permitted when recipe.preferenceOptimization is enabled");
   }
   // Re-validate the SERIALIZED initialization: this rejects a rehashed contract that keeps a
   // matching digest but relaxes loadTrainable/stackingForbidden/optimizer, rather than trusting
@@ -481,6 +561,14 @@ function positiveNumber(value, label, minimum, maximum) {
   return number;
 }
 
+function boundedNumber(value, label, minimum, maximum) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < minimum || number > maximum) {
+    throw new Error(`${label} must be a number from ${minimum} to ${maximum}`);
+  }
+  return number;
+}
+
 export function validateQwenAdapterStageZeroContract(input) {
   const contract = jsonObject(input, "training contract");
   if (contract.schema !== QWEN_ADAPTER_TRAINING_CONTRACT_SCHEMA) {
@@ -505,6 +593,7 @@ export function validateQwenAdapterStageZeroContract(input) {
   if (contract.recipe?.stage !== 0 || contract.recipe?.method !== "qlora-micro-overfit") {
     throw new Error("training contract must remain the stage-zero QLoRA micro-overfit proof");
   }
+  assertSupportedModelClass(contract);
   if (contract.recipe?.optimization?.loss !== "assistant-tokens-only") {
     throw new Error("stage-zero training must mask every non-assistant target token");
   }
@@ -534,15 +623,21 @@ export function validateCheckpoint(input, plan = null) {
   if (checkpoint.license !== "apache-2.0") {
     throw new Error("stage-zero checkpoint must retain the upstream Apache-2.0 license");
   }
-  if (checkpoint.architecture !== "Qwen3_5ForConditionalGeneration" ||
-      checkpoint.modelType !== "qwen3_5") {
-    throw new Error("checkpoint architecture does not match Qwen3.8-27B");
+  const pinnedLines = {
+    "Qwen/Qwen3.8-27B": { architecture: "Qwen3_5ForConditionalGeneration", modelType: "qwen3_5", shards: 18 },
+    "Qwen/Qwen4-35B-A3B": { architecture: "Qwen4MoeForConditionalGeneration", modelType: "qwen4_moe", shards: 33 }
+  };
+  const pinned = Object.values(pinnedLines).find(({ architecture }) => architecture === checkpoint.architecture);
+  if (!pinned || checkpoint.modelType !== pinned.modelType) {
+    throw new Error("checkpoint architecture does not match a supported pinned upstream line");
   }
   const shards = array(checkpoint.shards, "checkpoint.shards");
-  if (shards.length !== 18) throw new Error("checkpoint must contain exactly 18 weight shards");
+  if (shards.length !== pinned.shards) {
+    throw new Error(`checkpoint must contain exactly ${pinned.shards} weight shards`);
+  }
   const normalizedShards = shards.map((shard, index) => {
     const value = jsonObject(shard, `checkpoint.shards[${index}]`);
-    const expectedPath = `model-${String(index + 1).padStart(5, "0")}-of-00018.safetensors`;
+    const expectedPath = `model-${String(index + 1).padStart(5, "0")}-of-${String(pinned.shards).padStart(5, "0")}.safetensors`;
     if (value.path !== expectedPath) throw new Error(`Unexpected checkpoint shard: ${value.path}`);
     if (!SHA256.test(String(value.sha256 || ""))) {
       throw new Error(`checkpoint shard ${value.path} requires an LFS SHA-256 object id`);
@@ -582,10 +677,11 @@ function validatePlan(input) {
   if (plan.schema !== "amos.swarm-substrate-adapter-training" || plan.version !== 1) {
     throw new Error("Unsupported adapter training plan");
   }
-  if (plan.base?.trainingRepository !== "Qwen/Qwen3.8-27B" ||
+  const supportedRepositories = ["Qwen/Qwen3.8-27B", "Qwen/Qwen4-35B-A3B"];
+  if (!supportedRepositories.includes(plan.base?.trainingRepository) ||
       plan.base?.trainingMethod !== "qlora" ||
       plan.base?.trainFromCanonicalCheckpointRatherThanInferenceQuantization !== true) {
-    throw new Error("adapter plan must train QLoRA from the canonical Qwen3.8-27B checkpoint");
+    throw new Error("adapter plan must train QLoRA from a supported canonical checkpoint");
   }
   const stageZero = plan.trainingLadder?.find(({ stage }) => stage === 0);
   if (!stageZero || stageZero.id !== "pipeline-and-lineage-proof" ||

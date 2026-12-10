@@ -19,6 +19,7 @@ const stageZero = args.includes("--stage0");
 const excludeTreatmentIds = (option("--exclude-treatments") || "").split(",").map((value) => value.trim()).filter(Boolean);
 const splitStrategy = option("--split-strategy") || "mission-family";
 const realEpisodeUpsample = Number(option("--real-upsample") || "1");
+const syntheticCapPerFamily = option("--synthetic-cap-per-family") ? Number(option("--synthetic-cap-per-family")) : null;
 
 const plan = JSON.parse(await readFile(resolve(planPath), "utf8"));
 const store = await openSwarmLearningStore(resolve(storePath));
@@ -28,6 +29,7 @@ const dataset = await compileAmosNativeTrainingDataset({
   excludeTreatmentIds,
   splitStrategy,
   realEpisodeUpsample,
+  syntheticCapPerFamily,
   minimums: stageZero ? {
     trainingExamples: 64,
     validationExamples: 16,

@@ -1250,6 +1250,117 @@ class Qwen4MoeTrainerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TRAINER.validate_dataset(bad, bad_contract)
 
+    def test_validate_contract_accepts_anchored_dpo_and_rejects_unbound_preference_file(self):
+        def make_contract(**overrides):
+            contract = {
+                "schema": "amos.qwen-adapter-training-contract",
+                "version": 1,
+                "id": "contract-under-test",
+                "purpose": "amos-system-competence-sft",
+                "qualityClaimAllowed": False,
+                "promotionAllowed": False,
+                "recipe": {
+                    "stage": 1,
+                    "optimization": {"loss": "assistant-tokens-only"},
+                    "includeVisionTowerInAdapter": False,
+                },
+                "selection": {"trainerMayNotSelect": True},
+                "execution": {"liveInferenceEndpointMutable": False, "torchNativeJitDisabled": True},
+            }
+            contract.update(overrides)
+            contract["digest"] = TRAINER.digest_value({k: v for k, v in contract.items() if k != "digest"})
+            return contract
+
+        pref_contract = make_contract(
+            dataset={
+                "preferenceTrainingFile": {
+                    "path": "training.preference.jsonl",
+                    "sha256": "a" * 64,
+                    "rows": 320,
+                }
+            },
+            recipe={
+                "stage": 1,
+                "optimization": {"loss": "assistant-tokens-only"},
+                "includeVisionTowerInAdapter": False,
+                "preferenceOptimization": {
+                    "method": "anchored-dpo",
+                    "epochs": 1,
+                    "beta": 0.1,
+                    "anchorWeight": 0.25,
+                    "learningRate": 2e-5,
+                    "microBatchSize": 1,
+                    "gradientAccumulationSteps": 8,
+                },
+            },
+        )
+        TRAINER.validate_contract(pref_contract)
+
+        missing_file = make_contract(
+            recipe={
+                "stage": 1,
+                "optimization": {"loss": "assistant-tokens-only"},
+                "includeVisionTowerInAdapter": False,
+                "preferenceOptimization": {
+                    "method": "anchored-dpo",
+                    "epochs": 1,
+                    "beta": 0.1,
+                    "anchorWeight": 0.25,
+                    "learningRate": 2e-5,
+                    "microBatchSize": 1,
+                    "gradientAccumulationSteps": 8,
+                },
+            },
+        )
+        with self.assertRaises(ValueError):
+            TRAINER.validate_contract(missing_file)
+
+    def test_encode_preference_pair_and_anchored_dpo_gradients_match_finite_difference(self):
+        pair = {
+            "prompt": [
+                {"role": "system", "content": "system"},
+                {"role": "user", "content": "user"},
+            ],
+            "chosen": [{"role": "assistant", "content": "good"}],
+            "rejected": [{"role": "assistant", "content": "bad"}],
+            "metadata": {"exampleId": "pref-1"},
+        }
+        encoded = TRAINER.encode_preference_pair(FakeTokenizer(), pair, maximum_tokens=64)
+        self.assertEqual(encoded["chosen"]["labels"][:3], [-100, -100, -100])
+        self.assertEqual(encoded["chosen"]["labels"][3:], [20, 21])
+
+        with self.assertRaises(ValueError):
+            TRAINER.encode_preference_pair(
+                FakeTokenizer(),
+                {**pair, "rejected": [{"role": "assistant", "content": "good"}]},
+                maximum_tokens=64,
+            )
+
+        import math
+
+        def objective(sw, sl, ref_w=-5.0, ref_l=-6.0, tw=10, beta=0.1, anchor=0.25):
+            m = beta * ((sw - ref_w) - (sl - ref_l))
+            dpo = math.log1p(math.exp(-m)) if m >= 0 else -m + math.log1p(math.exp(m))
+            return dpo - anchor * (sw / tw)
+
+        sw, sl = -4.2, -5.8
+        gc, gr, dpo_loss, margin = TRAINER.anchored_dpo_pair_gradients(
+            chosen_logp=sw,
+            rejected_logp=sl,
+            ref_chosen_logp=-5.0,
+            ref_rejected_logp=-6.0,
+            chosen_tokens=10,
+            beta=0.1,
+            anchor_weight=0.25,
+        )
+        eps = 1e-6
+        fd_c = (objective(sw + eps, sl) - objective(sw - eps, sl)) / (2 * eps)
+        fd_r = (objective(sw, sl + eps) - objective(sw, sl - eps)) / (2 * eps)
+        self.assertAlmostEqual(gc, fd_c, places=6)
+        self.assertAlmostEqual(gr, fd_r, places=6)
+        self.assertGreater(margin, 0.0)
+        self.assertGreater(dpo_loss, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,62 @@
+{
+  "schema": "amos.swarm-sleep-standing-orders",
+  "version": 1,
+  "orders": [
+    {
+      "id": "rtx5090-qwen4-35b-training-harvest",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 0.1,
+      "payload": {
+        "modelIds": [
+          "qwen4-35b-a3b-q6-128k"
+        ],
+        "pool": "training",
+        "rulebook": "explicit",
+        "scenariosPerFamily": 1,
+        "harvest": true
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-training-harvest-implicit",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 0.1,
+      "payload": {
+        "modelIds": [
+          "qwen4-35b-a3b-q6-128k"
+        ],
+        "pool": "training",
+        "rulebook": "implicit",
+        "scenariosPerFamily": 1,
+        "harvest": true
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-holdout-eval",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 4,
+      "payload": {
+        "modelIds": [
+          "qwen4-35b-a3b-q6-128k"
+        ],
+        "pool": "holdout",
+        "rulebook": "explicit",
+        "scenariosPerFamily": 2,
+        "harvest": false
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-holdout-eval-implicit",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 4,
+      "payload": {
+        "modelIds": [
+          "qwen4-35b-a3b-q6-128k"
+        ],
+        "pool": "holdout",
+        "rulebook": "implicit",
+        "scenariosPerFamily": 2,
+        "harvest": false
+      }
+    }
+  ]
+}

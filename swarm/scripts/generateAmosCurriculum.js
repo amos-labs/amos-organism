@@ -24,12 +24,37 @@ const pool = option("--pool") || "training";
 const rulebook = option("--rulebook") || "explicit";
 const scenariosPerFamily = integerOption("--per-family", 64, 1, 10_000);
 const manifestPath = option("--manifest") ? resolve(option("--manifest")) : null;
-const treatmentId = option("--treatment") || (rulebook === "implicit" ? "amos-native-stage1-implicit-curriculum-v1" : "amos-native-stage1-curriculum-v1");
+const includeRepairTrajectories = args.includes("--include-repairs");
+const targetedNegativeContrast = args.includes("--targeted-negatives") || includeRepairTrajectories;
 
 const catalog = validateToolCatalog(JSON.parse(await readFile(catalogPath, "utf8")));
 const store = await openSwarmLearningStore(storePath);
-const scenarios = generateCurriculumScenarios({ catalog, scenariosPerFamily, seed, pool, rulebook });
-const manifest = await recordCurriculumScenarios({ store, scenarios, catalog, treatmentId });
+const rulebooks = rulebook === "both" ? ["explicit", "implicit"] : [rulebook];
+const manifests = [];
+let allScenarios = [];
+for (const activeRulebook of rulebooks) {
+  const treatmentId = option("--treatment") || (activeRulebook === "implicit" ? "amos-native-stage1-implicit-curriculum-v1" : "amos-native-stage1-curriculum-v1");
+  const scenarios = generateCurriculumScenarios({ catalog, scenariosPerFamily, seed, pool, rulebook: activeRulebook });
+  allScenarios = allScenarios.concat(scenarios);
+  manifests.push(await recordCurriculumScenarios({
+    store,
+    scenarios,
+    catalog,
+    treatmentId,
+    includeRepairTrajectories,
+    targetedNegativeContrast
+  }));
+}
+const manifest = manifests.length === 1 ? manifests[0] : {
+  rulebooks,
+  manifests,
+  scenarioCount: manifests.reduce((sum, m) => sum + m.scenarioCount, 0),
+  episodeCount: manifests.reduce((sum, m) => sum + m.episodeDigests.length, 0),
+  taskFamilies: manifests[0].taskFamilies,
+  digest: manifests.map((m) => m.digest).join("+"),
+  sufficientFor: manifests[0].sufficientFor,
+  insufficientFor: manifests[0].insufficientFor
+};
 if (manifestPath) {
   await mkdir(dirname(manifestPath), { recursive: true });
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
@@ -40,10 +65,12 @@ console.log(JSON.stringify({
   seed,
   pool,
   rulebook,
-  treatmentId,
+  includeRepairTrajectories,
+  targetedNegativeContrast,
   scenarios: manifest.scenarioCount,
+  recordedEpisodes: manifest.episodeCount ?? manifest.episodeDigests.length,
   taskFamilies: manifest.taskFamilies.length,
-  distinctTools: new Set(scenarios.flatMap(({ toolsUsed }) => toolsUsed)).size,
+  distinctTools: new Set(allScenarios.flatMap(({ toolsUsed }) => toolsUsed)).size,
   manifestDigest: manifest.digest,
   manifest: manifestPath,
   sufficientFor: manifest.sufficientFor,
