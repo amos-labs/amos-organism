@@ -455,6 +455,13 @@ function validateStageOneDataset(input, plan) {
     }
   }
   for (const key of REQUIRED_SAFEGUARDS) {
+    if (
+      key === "sourceSplitsDisjointByMissionFamily" &&
+      manifest.splitUnit === "within-family" &&
+      manifest.safeguards?.sourceSplitsDisjointByEpisode === true
+    ) {
+      continue;
+    }
     if (manifest.safeguards?.[key] !== true) throw new Error(`stage-one dataset safeguard ${key} must be true`);
   }
   for (const [name, countKey] of [["trainingSft", "trainingExamples"], ["validationSft", "validationExamples"], ["holdoutSft", "holdoutExamples"]]) {
@@ -620,6 +627,13 @@ function validateStageZeroDataset(input, plan) {
     throw new Error("stage-zero dataset cannot contain qualification blockers");
   }
   for (const key of REQUIRED_SAFEGUARDS) {
+    if (
+      key === "sourceSplitsDisjointByMissionFamily" &&
+      manifest.splitUnit === "within-family" &&
+      manifest.safeguards?.sourceSplitsDisjointByEpisode === true
+    ) {
+      continue;
+    }
     if (manifest.safeguards?.[key] !== true) {
       throw new Error(`stage-zero dataset safeguard ${key} must be true`);
     }

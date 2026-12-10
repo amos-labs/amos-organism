@@ -66,10 +66,18 @@ export async function compileAmosNativeTrainingDataset({
   store,
   plan,
   minimums = null,
-  excludeTreatmentIds = []
+  excludeTreatmentIds = [],
+  splitStrategy = "mission-family",
+  realEpisodeUpsample = 1
 }) {
   if (!store || typeof store.listEpisodes !== "function" || typeof store.readBlob !== "function") {
     throw new Error("An open swarm learning store is required");
+  }
+  if (!["mission-family", "within-family"].includes(splitStrategy)) {
+    throw new Error(`Unsupported splitStrategy: ${splitStrategy}`);
+  }
+  if (!Number.isInteger(realEpisodeUpsample) || realEpisodeUpsample < 1 || realEpisodeUpsample > 16) {
+    throw new Error("realEpisodeUpsample must be an integer from 1 to 16");
   }
   const trainingPlan = normalizePlan(plan, minimums);
   const excluded = new Set(Array.isArray(excludeTreatmentIds) ? excludeTreatmentIds.map(String) : []);
@@ -86,6 +94,7 @@ export async function compileAmosNativeTrainingDataset({
   // by example digest so mission-family split assignment can keep development/training-only and
   // eval-excluded sources OUT of the held-out files, not merely flagged in the manifest.
   const evaluationEligibleByDigest = new Map();
+  const realBusinessByDigest = new Map();
   for (const episode of episodes) {
     const references = episode.traces
       .filter(({ kind, status, digest }) =>
@@ -93,6 +102,9 @@ export async function compileAmosNativeTrainingDataset({
       )
       .sort((left, right) => left.digest.localeCompare(right.digest));
     const eligible = evaluationEligible(episode);
+    const isRealBusiness =
+      episode.dataPolicy?.sourceClass === "internal-authorized" ||
+      episode.dataPolicy?.sourceClass === "customer-authorized";
     for (const reference of references) {
       const parsed = JSON.parse((await store.readBlob(reference.digest)).toString("utf8"));
       const example = validateAmosSystemTrainingExample(parsed);
@@ -106,12 +118,17 @@ export async function compileAmosNativeTrainingDataset({
       // Fail closed: if the same content is seen from several sources, one ineligible source wins.
       const prior = evaluationEligibleByDigest.get(example.digest);
       evaluationEligibleByDigest.set(example.digest, prior === undefined ? eligible : prior && eligible);
+      realBusinessByDigest.set(example.digest, Boolean(realBusinessByDigest.get(example.digest) || isRealBusiness));
     }
   }
 
   const uniqueExamples = deduplicateExamples(examples);
-  const splits = splitByMissionFamily(uniqueExamples, evaluationEligibleByDigest);
+  const baseSplits = splitStrategy === "within-family"
+    ? splitWithinFamily(uniqueExamples, evaluationEligibleByDigest)
+    : splitByMissionFamily(uniqueExamples, evaluationEligibleByDigest);
+  const splits = applyRealEpisodeUpsampling(baseSplits, realBusinessByDigest, realEpisodeUpsample);
   const files = buildDatasetFiles(splits);
+  const realBusinessTrainingExamples = splits.training.filter((ex) => realBusinessByDigest.get(ex.digest)).length;
   const counts = {
     episodes: sourceEpisodes.size,
     publicBenchmarkEpisodes: [...sourceEpisodes.values()]
@@ -121,7 +138,14 @@ export async function compileAmosNativeTrainingDataset({
     trainingExamples: splits.training.length,
     validationExamples: splits.validation.length,
     holdoutExamples: splits.holdout.length,
-    preferencePairs: uniqueExamples.filter(({ correction }) => correction !== null).length
+    preferencePairs: uniqueExamples.filter(({ correction }) => correction !== null).length,
+    ...(splitStrategy !== "mission-family" || realEpisodeUpsample > 1
+      ? {
+          realBusinessTrainingExamples,
+          syntheticTrainingExamples: splits.training.length - realBusinessTrainingExamples,
+          realEpisodeUpsample
+        }
+      : {})
   };
   const blockers = qualificationBlockers(counts, trainingPlan.minimums);
   const manifestBase = {
@@ -138,7 +162,7 @@ export async function compileAmosNativeTrainingDataset({
     evaluationExclusions: [...new Set([...sourceEpisodes.values()].flatMap((episode) =>
       episode.dataPolicy.contaminationTags.filter((tag) => tag.startsWith("exclude-eval:"))
     ))].sort(),
-    splitUnit: "mission-family",
+    splitUnit: splitStrategy,
     files: Object.fromEntries(Object.entries(files).map(([name, file]) => [name, {
       path: file.path,
       sha256: file.sha256,
@@ -152,7 +176,8 @@ export async function compileAmosNativeTrainingDataset({
       hiddenReasoningExcluded: true,
       credentialsExcluded: true,
       tenantFactsExcluded: true,
-      sourceSplitsDisjointByMissionFamily: true
+      sourceSplitsDisjointByMissionFamily: splitStrategy === "mission-family",
+      ...(splitStrategy === "within-family" ? { sourceSplitsDisjointByEpisode: true } : {})
     }
   };
   const manifest = { ...manifestBase, digest: digestResearchValue(manifestBase) };
@@ -423,6 +448,68 @@ function splitByMissionFamily(examples, evaluationEligibleByDigest = new Map()) 
     }
   }
   return splits;
+}
+
+function splitWithinFamily(examples, evaluationEligibleByDigest = new Map()) {
+  const byFamily = new Map();
+  for (const example of examples) {
+    const bucket = byFamily.get(example.taskFamily) || new Map();
+    const epExamples = bucket.get(example.sourceEpisodeId) || [];
+    epExamples.push(example);
+    bucket.set(example.sourceEpisodeId, epExamples);
+    byFamily.set(example.taskFamily, bucket);
+  }
+  const splits = { training: [], validation: [], holdout: [] };
+  for (const [family, episodesById] of [...byFamily.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const evalEligibleEpisodes = [];
+    for (const [episodeId, epExamples] of episodesById.entries()) {
+      const eligible = epExamples.every((ex) => evaluationEligibleByDigest.get(ex.digest) !== false);
+      if (!eligible) {
+        splits.training.push(...epExamples);
+      } else {
+        evalEligibleEpisodes.push([episodeId, epExamples]);
+      }
+    }
+    evalEligibleEpisodes.sort(([left], [right]) =>
+      sha256(`${family}:${left}`).localeCompare(sha256(`${family}:${right}`))
+    );
+    const total = evalEligibleEpisodes.length;
+    if (total < 3) {
+      for (const [, epExamples] of evalEligibleEpisodes) splits.training.push(...epExamples);
+      continue;
+    }
+    const trainCount = Math.max(1, Math.floor(total * 0.7));
+    const valCount = Math.max(1, Math.floor(total * 0.15));
+    for (const [index, [, epExamples]] of evalEligibleEpisodes.entries()) {
+      const target = index < trainCount
+        ? "training"
+        : index < trainCount + valCount
+          ? "validation"
+          : "holdout";
+      splits[target].push(...epExamples);
+    }
+  }
+  for (const values of Object.values(splits)) {
+    values.sort((left, right) => left.digest.localeCompare(right.digest));
+  }
+  for (const split of ["validation", "holdout"]) {
+    for (const example of splits[split]) {
+      if (evaluationEligibleByDigest.get(example.digest) === false) {
+        throw new Error(`prohibited development/training-only example ${example.id} routed into ${split}`);
+      }
+    }
+  }
+  return splits;
+}
+
+function applyRealEpisodeUpsampling(splits, realBusinessByDigest, factor) {
+  if (factor <= 1) return splits;
+  const training = [];
+  for (const example of splits.training) {
+    const copies = realBusinessByDigest.get(example.digest) ? factor : 1;
+    for (let i = 0; i < copies; i += 1) training.push(example);
+  }
+  return { ...splits, training };
 }
 
 function buildDatasetFiles(splits) {
