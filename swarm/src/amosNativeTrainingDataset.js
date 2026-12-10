@@ -10,8 +10,12 @@ export const AMOS_NATIVE_DATASET_VERSION = 1;
 export const SYNTHETIC_CURRICULUM_TREATMENT_IDS = new Set([
   "amos-native-stage0-curriculum-v1",
   "amos-native-stage1-curriculum-v1",
+  "amos-native-stage1-curriculum-v1-repair",
   "amos-native-stage1-implicit-curriculum-v1",
+  "amos-native-stage1-implicit-curriculum-v1-repair",
   "amos-native-stage1-repair-curriculum-v1",
+  "amos-native-stage1-coding-curriculum-v1",
+  "amos-native-stage1-coding-curriculum-v1-repair",
   "amos-native-harvested-pairs-v1",
   "amos-owned-qwen-swarm-curriculum-v1",
   "terminal-bench-holographic-swarm-v1"

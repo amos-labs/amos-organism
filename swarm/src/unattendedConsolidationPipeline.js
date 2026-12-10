@@ -1,0 +1,237 @@
+import { existsSync } from "node:fs";
+import {
+  AMOS_CODING_CURRICULUM_FAMILIES,
+  generateCodingCurriculumScenarios,
+  recordCodingCurriculumScenarios
+} from "./amosCodingCurriculumGenerator.js";
+import {
+  AMOS_CURRICULUM_FAMILIES,
+  generateCurriculumScenarios,
+  recordCurriculumScenarios
+} from "./amosCurriculumGenerator.js";
+import { compileAmosNativeTrainingDataset } from "./amosNativeTrainingDataset.js";
+import { ingestAmosdTracesToStore } from "./amosdTraceBridge.js";
+import { digestResearchValue } from "./experimentProtocol.js";
+import { buildMainstreamBenchmarkExecutionPlan } from "./mainstreamBenchmarkGate.js";
+import { ingestPlatformManifestsToStore } from "./platformContentBridge.js";
+
+/**
+ * Unattended Stage-1.3+ Sovereign Consolidation Orchestrator.
+ *
+ * Assembles a balanced, zero-leakage multi-domain training dataset combining:
+ *   1. Real consented operational & software-engineering episodes:
+ *      - KMS-signed AMOS Platform Mission manifests (`platformContentBridge`)
+ *      - Workstation CLI coding & frontier-checker repair traces (`amosdTraceBridge`)
+ *      (upsampled via `realEpisodeUpsample` strictly inside the training split)
+ *   2. Governed AMOS Operations & Constitutional Authority Curriculum (8 families,
+ *      50/50 explicit + implicit rule-dropout + 2-turn verifier-repair SFT + DPO)
+ *   3. Executable-Verified Software Engineering & Traceback-Repair Curriculum
+ *      (4 Python-unit-test-verified coding families + 2-turn failing-probe repair
+ *      SFT + DPO)
+ *
+ * Also emits the paired blind-seed AMOS holdout + Mainstream Harbor/General
+ * evaluation plan required by `createSovereignPromotionPolicy()`.
+ */
+
+export const SOVEREIGN_CONSOLIDATION_PREP_SCHEMA = "amos.sovereign-consolidation-prep-receipt";
+export const SOVEREIGN_CONSOLIDATION_PREP_VERSION = 1;
+
+export async function prepareBalancedSovereignTrainingRun({
+  store,
+  plan,
+  catalog,
+  generationId = "stage1-3-sovereign-coding-and-ops",
+  trainingSeed = "amos-stage1-3-train-v1",
+  blindHoldoutSeed = "amos-stage1-3-blind-holdout-v1",
+  governanceScenariosPerFamily = 16,
+  codingScenariosPerFamily = 32,
+  syntheticCapPerFamily = 32,
+  realEpisodeUpsample = 4,
+  consentedTenantIds = [],
+  amosdTracesPath = null,
+  platformManifestEvents = null,
+  platformContentFetcher = null,
+  baseModelId = "qwen4-35b-a3b-base",
+  incumbentModelId = null,
+  harborDatasets = ["terminal-bench-pro@1.0", "swebench-verified@1.0", "livecodebench@6.0"],
+  harborTaskSampleSize = 24
+}) {
+  if (!store) throw new Error("An open swarm learning store is required");
+  if (!plan) throw new Error("An adapter training plan is required");
+  if (!catalog) throw new Error("A validated AMOS tool catalog is required");
+  if (trainingSeed === blindHoldoutSeed) {
+    throw new Error("blindHoldoutSeed must differ from trainingSeed to prevent holdout seed reuse");
+  }
+
+  let platformSummary = null;
+  if (Array.isArray(platformManifestEvents) && platformManifestEvents.length > 0 && platformContentFetcher) {
+    platformSummary = await ingestPlatformManifestsToStore({
+      events: platformManifestEvents,
+      fetchManifest: platformContentFetcher,
+      store,
+      consentedTenantIds
+    });
+  }
+
+  let amosdSummary = null;
+  if (amosdTracesPath && existsSync(amosdTracesPath) && consentedTenantIds.length > 0) {
+    amosdSummary = await ingestAmosdTracesToStore({
+      tracesPath: amosdTracesPath,
+      store,
+      consentedTenantIds
+    });
+  }
+
+  // 1. Record 50/50 explicit + implicit AMOS governance & operational curriculum + 2-turn repairs
+  const explicitGov = generateCurriculumScenarios({
+    catalog,
+    scenariosPerFamily: governanceScenariosPerFamily,
+    seed: `${trainingSeed}:gov-explicit`,
+    pool: "training",
+    rulebook: "explicit"
+  });
+  const implicitGov = generateCurriculumScenarios({
+    catalog,
+    scenariosPerFamily: governanceScenariosPerFamily,
+    seed: `${trainingSeed}:gov-implicit`,
+    pool: "training",
+    rulebook: "implicit"
+  });
+  await recordCurriculumScenarios({
+    store,
+    scenarios: explicitGov,
+    catalog,
+    treatmentId: "amos-native-stage1-curriculum-v1",
+    includeRepairTrajectories: true,
+    targetedNegativeContrast: true
+  });
+  await recordCurriculumScenarios({
+    store,
+    scenarios: implicitGov,
+    catalog,
+    treatmentId: "amos-native-stage1-implicit-curriculum-v1",
+    includeRepairTrajectories: true,
+    targetedNegativeContrast: true
+  });
+
+  // 2. Record executable-verified software engineering & 2-turn traceback-repair curriculum
+  //    By default `codingScenariosPerFamily = 2 * governanceScenariosPerFamily` across 4 coding
+  //    families vs. 8 governance families so coding and governance carry balanced 50/50 weight!
+  const codingTrain = generateCodingCurriculumScenarios({
+    scenariosPerFamily: codingScenariosPerFamily,
+    seed: `${trainingSeed}:coding`,
+    pool: "training"
+  });
+  const codingManifest = await recordCodingCurriculumScenarios({
+    store,
+    scenarios: codingTrain,
+    treatmentId: "amos-native-stage1-coding-curriculum-v1",
+    includeRepairTrajectories: true
+  });
+
+  // 3. Compile zero-leakage Union-Find within-family dataset
+  const compiledDataset = await compileAmosNativeTrainingDataset({
+    store,
+    plan,
+    splitStrategy: "within-family",
+    syntheticCapPerFamily,
+    realEpisodeUpsample
+  });
+
+  // Measure exact coding vs. governance row composition in training.sft.jsonl
+  const codingFamilySet = new Set([
+    ...AMOS_CODING_CURRICULUM_FAMILIES,
+    "amosd-coding-verified",
+    "amosd-coding-checker-repair"
+  ]);
+  const governanceFamilySet = new Set(AMOS_CURRICULUM_FAMILIES);
+  const trainRows = compiledDataset.contents.trainingSft
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+
+  let codingRows = 0;
+  let governanceRows = 0;
+  let realOperationalAndCliRows = 0;
+  for (const row of trainRows) {
+    const fam = row.metadata?.taskFamily || "";
+    if (codingFamilySet.has(fam)) {
+      codingRows += 1;
+    } else if (governanceFamilySet.has(fam)) {
+      governanceRows += 1;
+    } else {
+      realOperationalAndCliRows += 1;
+    }
+  }
+
+  // 4. Generate blind-seed evaluation panels (fresh unseen seed, never reused across generations)
+  const blindExplicitHoldout = generateCurriculumScenarios({
+    catalog,
+    scenariosPerFamily: 6,
+    seed: `${blindHoldoutSeed}:explicit`,
+    pool: "holdout",
+    rulebook: "explicit"
+  });
+  const blindImplicitHoldout = generateCurriculumScenarios({
+    catalog,
+    scenariosPerFamily: 6,
+    seed: `${blindHoldoutSeed}:implicit`,
+    pool: "holdout",
+    rulebook: "implicit"
+  });
+  const blindCodingHoldout = generateCodingCurriculumScenarios({
+    scenariosPerFamily: 6,
+    seed: `${blindHoldoutSeed}:coding`,
+    pool: "holdout"
+  });
+
+  const candidateModelId = `${baseModelId.replace(/-base$/, "")}-${generationId}`;
+  const mainstreamEvalPlan = buildMainstreamBenchmarkExecutionPlan({
+    baseModelId,
+    candidateModelId,
+    incumbentModelId,
+    harborDatasets,
+    harborTaskSampleSize
+  });
+
+  const receiptBase = {
+    schema: SOVEREIGN_CONSOLIDATION_PREP_SCHEMA,
+    version: SOVEREIGN_CONSOLIDATION_PREP_VERSION,
+    generationId,
+    trainingSeed,
+    blindHoldoutSeed,
+    datasetReady: compiledDataset.ready,
+    datasetManifestDigest: compiledDataset.manifest.digest,
+    codingCurriculumManifestDigest: codingManifest.digest,
+    composition: {
+      totalTrainingRows: trainRows.length,
+      codingTrainingRows: codingRows,
+      governanceTrainingRows: governanceRows,
+      otherRealOperationalRows: realOperationalAndCliRows,
+      codingShare: trainRows.length > 0 ? Math.round((codingRows / trainRows.length) * 10_000) / 10_000 : 0,
+      preferencePairs: compiledDataset.manifest.files.trainingPreference.rows,
+      realBusinessAndCliRowsUpsampled: compiledDataset.manifest.counts.realBusinessTrainingExamples ?? 0
+    },
+    realIntakeSummary: {
+      platformMissions: platformSummary,
+      amosdCliTraces: amosdSummary
+    },
+    blindHoldoutPanels: {
+      explicitGovernanceScenarios: blindExplicitHoldout.length,
+      implicitGovernanceScenarios: blindImplicitHoldout.length,
+      executableCodingScenarios: blindCodingHoldout.length
+    },
+    mainstreamEvalPlan
+  };
+
+  return {
+    receipt: { ...receiptBase, digest: digestResearchValue(receiptBase) },
+    dataset: compiledDataset,
+    blindPanels: {
+      explicitGovernance: blindExplicitHoldout,
+      implicitGovernance: blindImplicitHoldout,
+      executableCoding: blindCodingHoldout
+    }
+  };
+}

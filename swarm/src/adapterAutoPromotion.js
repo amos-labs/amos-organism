@@ -6,6 +6,11 @@ import {
   shadowGateFromMissionComparison,
   validateAdapterCandidate
 } from "./adapterCandidates.js";
+import {
+  DEFAULT_MAINSTREAM_BENCHMARK_THRESHOLDS,
+  evaluateMainstreamBenchmarkGate,
+  normalizeMainstreamBenchmarkThresholds
+} from "./mainstreamBenchmarkGate.js";
 
 /**
  * Automated harness-gated adapter promotion controller.
@@ -56,10 +61,31 @@ export function createPromotionPolicy(overrides = {}) {
     canary: {
       ...DEFAULT_PROMOTION_POLICY.canary,
       ...(overrides.canary ?? {})
-    }
+    },
+    ...(overrides.mainstreamBenchmarks !== undefined
+      ? { mainstreamBenchmarks: normalizeMainstreamBenchmarkThresholds(overrides.mainstreamBenchmarks) }
+      : {})
   };
   validatePolicyShape(merged);
   return { ...merged, digest: digestResearchValue(merged) };
+}
+
+/**
+ * Sovereign Stage-1.3+ promotion policy requiring BOTH AMOS Explicit/Implicit
+ * holdout dominance AND dual-anchor non-regression on mainstream coding &
+ * general intelligence benchmarks (SWE-bench / Terminal-Bench Pro / LiveCodeBench /
+ * HumanEval + GSM8K / MMLU-Pro / IFEval).
+ */
+export function createSovereignPromotionPolicy(overrides = {}) {
+  return createPromotionPolicy({
+    id: "amos-qwen4-sovereign-auto-promotion-v2",
+    ...overrides,
+    mainstreamBenchmarks: {
+      ...DEFAULT_MAINSTREAM_BENCHMARK_THRESHOLDS,
+      required: true,
+      ...(overrides.mainstreamBenchmarks ?? {})
+    }
+  });
 }
 
 export function validatePromotionPolicy(policyInput) {
@@ -191,6 +217,9 @@ export function runAutomatedPromotionHarness({
   replicatingSeedComparisons = [],
   smokeProbes = null,
   safetyCanary = null,
+  mainstreamBenchmarkReport = null,
+  harborBenchmarkReports = [],
+  incumbentBenchmarkReport = null,
   missionComparison = null,
   canaryTelemetry = null,
   adapterModelId,
@@ -239,6 +268,30 @@ export function runAutomatedPromotionHarness({
     }
     const safety = evaluateSafetyAndSmokeHarness({ policy: validatedPolicy, smokeProbes, safetyCanary });
     extraFailures.push(...safety.failures);
+    const mbThresholds = validatedPolicy.mainstreamBenchmarks;
+    if (mbThresholds?.required || mainstreamBenchmarkReport || (harborBenchmarkReports && harborBenchmarkReports.length > 0)) {
+      const mainstreamVerdict = evaluateMainstreamBenchmarkGate({
+        report: mainstreamBenchmarkReport,
+        harborReports: harborBenchmarkReports,
+        incumbentReport: incumbentBenchmarkReport,
+        thresholds: mbThresholds ?? DEFAULT_MAINSTREAM_BENCHMARK_THRESHOLDS
+      });
+      if (!mainstreamVerdict.passed) {
+        extraFailures.push(...mainstreamVerdict.failures);
+      }
+      gate.metrics = {
+        ...gate.metrics,
+        mainstreamBenchmarks: {
+          passed: mainstreamVerdict.passed,
+          suiteCount: mainstreamVerdict.metrics.suiteCount,
+          codingSuiteCount: mainstreamVerdict.metrics.codingSuiteCount,
+          totalItems: mainstreamVerdict.metrics.totalItems,
+          aggregateDeltaVsBase: mainstreamVerdict.metrics.aggregateDeltaVsBase,
+          aggregateDeltaVsIncumbent: mainstreamVerdict.metrics.aggregateDeltaVsIncumbent,
+          recommendExpandedPanel: mainstreamVerdict.recommendExpandedPanel
+        }
+      };
+    }
     if (extraFailures.length > 0) {
       gate.status = "failed";
       gate.feedbackSignals = [...new Set([...gate.feedbackSignals, ...extraFailures])];
@@ -431,6 +484,9 @@ function validatePolicyShape(policy) {
   if (typeof policy.maxPerFamilyRegression !== "number" || policy.maxPerFamilyRegression < 0) throw new Error("policy.maxPerFamilyRegression invalid");
   if (!Array.isArray(policy.requiredSmokeProbes) || policy.requiredSmokeProbes.length === 0) throw new Error("policy.requiredSmokeProbes invalid");
   if (!policy.canary || !Number.isInteger(policy.canary.minRequests) || policy.canary.minRequests < 1) throw new Error("policy.canary.minRequests invalid");
+  if (policy.mainstreamBenchmarks !== undefined) {
+    normalizeMainstreamBenchmarkThresholds(policy.mainstreamBenchmarks);
+  }
 }
 
 function round6(value) {
