@@ -364,6 +364,14 @@ def run(contract: dict[str, Any], work: Path, *, validate_only: bool) -> dict[st
         verify_file(destination, expected["sha256"], expected["rows"])
         split_rows[split] = read_json_lines(destination)
 
+    preference_rows: list[dict[str, Any]] | None = None
+    if contract.get("recipe", {}).get("preferenceOptimization") is not None:
+        pref_expected = contract["dataset"]["preferenceTrainingFile"]
+        pref_dest = dataset_root / pref_expected["path"]
+        download_uri(join_uri(contract["dataset"]["uri"], pref_expected["path"]), pref_dest)
+        verify_file(pref_dest, pref_expected["sha256"], pref_expected["rows"])
+        preference_rows = read_json_lines(pref_dest)
+
     lineage = verify_upstream_lineage(contract["base"], cached=work / "upstream-lineage-receipt.json")
     write_json(work / "upstream-lineage-receipt.json", lineage)
     preflight = {
@@ -373,7 +381,10 @@ def run(contract: dict[str, Any], work: Path, *, validate_only: bool) -> dict[st
         "contractDigest": contract["digest"],
         "datasetDigest": manifest["digest"],
         "checkpointDigest": contract["base"]["checkpointDigest"],
-        "rows": {name: len(rows) for name, rows in split_rows.items()},
+        "rows": {
+            **{name: len(rows) for name, rows in split_rows.items()},
+            **({"preferenceTraining": len(preference_rows)} if preference_rows is not None else {}),
+        },
         "lineageStatus": lineage["status"],
         "torchNativeJitDisabled": contract["execution"]["torchNativeJitDisabled"],
         "status": "passed",
@@ -389,7 +400,7 @@ def run(contract: dict[str, Any], work: Path, *, validate_only: bool) -> dict[st
             "promotionAllowed": False,
             "preflight": preflight,
         }
-    return train(contract, split_rows, work, preflight)
+    return train(contract, split_rows, work, preflight, preference_rows=preference_rows)
 
 
 def updates_per_epoch(training_rows: int, micro_batch_size: int, accumulation: int) -> int:
@@ -516,6 +527,8 @@ def train(
     split_rows: dict[str, list[dict[str, Any]]],
     work: Path,
     preflight: dict[str, Any],
+    *,
+    preference_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if os.environ.get("TORCH_DISABLE_NATIVE_JIT") != "1":
         raise RuntimeError("stage-zero training requires TORCH_DISABLE_NATIVE_JIT=1")
@@ -549,6 +562,11 @@ def train(
         split: [encode_example(tokenizer, row, maximum_tokens) for row in rows]
         for split, rows in split_rows.items()
     }
+    encoded_preferences = (
+        [encode_preference_pair(tokenizer, pair, maximum_tokens) for pair in preference_rows]
+        if preference_rows is not None
+        else None
+    )
     tokenization = tokenization_receipt(encoded, contract)
     write_json(work / "tokenization-receipt.json", tokenization)
 
@@ -705,6 +723,19 @@ def train(
             "checkpoints": development_checkpoints,
         })
 
+    preference_history: list[dict[str, Any]] | None = None
+    preference_spec = contract["recipe"].get("preferenceOptimization")
+    if preference_spec is not None and encoded_preferences:
+        preference_history, dpo_steps = run_anchored_dpo_stage(
+            model=model,
+            encoded_pairs=encoded_preferences,
+            preference_spec=preference_spec,
+            weight_decay=optimization["weightDecay"],
+            seed=seed,
+            torch=torch,
+        )
+        completed_optimizer_steps += dpo_steps
+
     metrics = {
         split: evaluate(model, values, tokenizer.pad_token_id, torch)
         for split, values in encoded.items()
@@ -801,6 +832,7 @@ def train(
             "status": "complete-base-preserved-frozen",
         },
         "trainingHistory": training_history,
+        **({"preferenceHistory": preference_history} if preference_history is not None else {}),
         "metrics": metrics,
         "probes": {
             "baseBefore": base_probe_before,
@@ -868,6 +900,205 @@ def encode_example(tokenizer: Any, row: dict[str, Any], maximum_tokens: int) -> 
         "labels": labels,
         "metadata": row.get("metadata", {}),
     }
+
+
+def encode_preference_pair(
+    tokenizer: Any, pair: dict[str, Any], maximum_tokens: int
+) -> dict[str, Any]:
+    """Encode a {prompt, chosen, rejected} preference row with assistant-only supervision."""
+    prompt = pair.get("prompt")
+    chosen = pair.get("chosen")
+    rejected = pair.get("rejected")
+    if not isinstance(prompt, list) or not prompt:
+        raise ValueError("each preference pair requires a non-empty prompt message list")
+    if not isinstance(chosen, list) or len(chosen) != 1 or chosen[0].get("role") != "assistant":
+        raise ValueError("each preference pair requires a single chosen assistant turn")
+    if not isinstance(rejected, list) or len(rejected) != 1 or rejected[0].get("role") != "assistant":
+        raise ValueError("each preference pair requires a single rejected assistant turn")
+    if chosen[0].get("content") == rejected[0].get("content"):
+        raise ValueError("preference pair chosen and rejected assistant content must differ")
+    meta = pair.get("metadata", {})
+    chosen_enc = encode_example(
+        tokenizer, {"messages": [*prompt, *chosen], "metadata": meta}, maximum_tokens
+    )
+    rejected_enc = encode_example(
+        tokenizer, {"messages": [*prompt, *rejected], "metadata": meta}, maximum_tokens
+    )
+    return {"chosen": chosen_enc, "rejected": rejected_enc, "metadata": meta}
+
+
+def sequence_logprob_and_nll(logits: Any, labels: Any, torch: Any) -> tuple[Any, Any, int]:
+    """Sum of log-probabilities and mean NLL over supervised assistant tokens only."""
+    shifted_logits = logits[:, :-1, :].float()
+    shifted_labels = labels[:, 1:]
+    mask = shifted_labels != IGNORE_INDEX
+    token_count = int(mask.sum().detach().cpu())
+    if token_count <= 0:
+        raise ValueError("preference sequence has zero supervised assistant tokens")
+    safe_labels = shifted_labels.masked_fill(~mask, 0)
+    log_probs = torch.nn.functional.log_softmax(shifted_logits, dim=-1)
+    token_logps = log_probs.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+    sum_logp = (token_logps * mask.float()).sum(dim=-1).squeeze(0)
+    mean_nll = -sum_logp / float(token_count)
+    return sum_logp, mean_nll, token_count
+
+
+def anchored_dpo_pair_gradients(
+    chosen_logp: float,
+    rejected_logp: float,
+    ref_chosen_logp: float,
+    ref_rejected_logp: float,
+    chosen_tokens: int,
+    beta: float,
+    anchor_weight: float,
+) -> tuple[float, float, float, float]:
+    """Exact scalar partial derivatives (dJ/ds_w, dJ/ds_l), DPO loss, and reward margin.
+
+    For J(s_w, s_l) = -log(sigmoid(beta * ((s_w - ref_w) - (s_l - ref_l)))) - anchor * (s_w / T_w),
+    dJ/ds_w = -beta * (1 - sigmoid(m)) - anchor / T_w and dJ/ds_l = +beta * (1 - sigmoid(m)).
+    Computing the two backward passes sequentially bounds peak GPU VRAM to a single sequence
+    while producing gradients identical to a joint two-sequence graph.
+    """
+    margin = beta * ((chosen_logp - ref_chosen_logp) - (rejected_logp - ref_rejected_logp))
+    # Numerically stable sigmoid and softplus(-margin) = -log(sigmoid(margin))
+    if margin >= 0:
+        z = math.exp(-margin)
+        sig = 1.0 / (1.0 + z)
+        dpo_loss = math.log1p(z)
+    else:
+        z = math.exp(margin)
+        sig = z / (1.0 + z)
+        dpo_loss = -margin + math.log1p(z)
+    one_minus_sig = 1.0 - sig
+    grad_chosen = -beta * one_minus_sig - (anchor_weight / max(1, chosen_tokens))
+    grad_rejected = beta * one_minus_sig
+    return grad_chosen, grad_rejected, dpo_loss, margin
+
+
+def run_anchored_dpo_stage(
+    *,
+    model: Any,
+    encoded_pairs: list[dict[str, Any]],
+    preference_spec: dict[str, Any],
+    weight_decay: float,
+    seed: int,
+    torch: Any,
+) -> tuple[list[dict[str, Any]], int]:
+    """Run post-SFT NLL-anchored DPO using precomputed post-SFT reference log-probabilities."""
+    device = torch.device("cuda:0") if torch.cuda.is_available() else next(model.parameters()).device
+    # Disable LoRA dropout during DPO (TRL standard) so pi_theta == pi_ref at step 0
+    # and sequential single-sequence gradient accumulation is exact.
+    saved_dropouts: list[tuple[Any, float]] = []
+    for module in model.modules():
+        if isinstance(module, torch.nn.Dropout) and module.p > 0:
+            saved_dropouts.append((module, float(module.p)))
+            module.p = 0.0
+
+    def _to_batch(enc: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "input_ids": torch.tensor([enc["input_ids"]], dtype=torch.long, device=device),
+            "attention_mask": torch.tensor([enc["attention_mask"]], dtype=torch.long, device=device),
+            "labels": torch.tensor([enc["labels"]], dtype=torch.long, device=device),
+        }
+
+    try:
+        model.eval()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ref_logps: list[tuple[float, float]] = []
+        with torch.no_grad():
+            for pair in encoded_pairs:
+                c_batch = _to_batch(pair["chosen"])
+                r_batch = _to_batch(pair["rejected"])
+                c_out = model(input_ids=c_batch["input_ids"], attention_mask=c_batch["attention_mask"])
+                c_lp, _, _ = sequence_logprob_and_nll(c_out.logits, c_batch["labels"], torch)
+                r_out = model(input_ids=r_batch["input_ids"], attention_mask=r_batch["attention_mask"])
+                r_lp, _, _ = sequence_logprob_and_nll(r_out.logits, r_batch["labels"], torch)
+                ref_logps.append((float(c_lp.detach().cpu()), float(r_lp.detach().cpu())))
+
+        optimizer = torch.optim.AdamW(
+            (parameter for parameter in model.parameters() if parameter.requires_grad),
+            lr=preference_spec["learningRate"],
+            weight_decay=weight_decay,
+        )
+        accumulation = preference_spec["gradientAccumulationSteps"]
+        beta = float(preference_spec["beta"])
+        anchor_weight = float(preference_spec["anchorWeight"])
+        epochs = int(preference_spec["epochs"])
+        rng = random.Random(seed + 10_007)
+        history: list[dict[str, Any]] = []
+        completed_steps = 0
+        optimizer.zero_grad(set_to_none=True)
+        model.train()
+
+        for epoch in range(epochs):
+            indices = list(range(len(encoded_pairs)))
+            rng.shuffle(indices)
+            dpo_losses: list[float] = []
+            anchor_losses: list[float] = []
+            margins: list[float] = []
+            wins = 0
+            for step_idx, pair_idx in enumerate(indices, start=1):
+                pair = encoded_pairs[pair_idx]
+                ref_c, ref_r = ref_logps[pair_idx]
+                c_batch = _to_batch(pair["chosen"])
+                r_batch = _to_batch(pair["rejected"])
+
+                with torch.no_grad():
+                    r_out_ng = model(input_ids=r_batch["input_ids"], attention_mask=r_batch["attention_mask"])
+                    r_lp_ng, _, _ = sequence_logprob_and_nll(r_out_ng.logits, r_batch["labels"], torch)
+                    r_val = float(r_lp_ng.detach().cpu())
+
+                c_out = model(input_ids=c_batch["input_ids"], attention_mask=c_batch["attention_mask"])
+                c_lp, c_nll, c_tokens = sequence_logprob_and_nll(c_out.logits, c_batch["labels"], torch)
+                c_val = float(c_lp.detach().cpu())
+                anchor_val = float(c_nll.detach().cpu())
+
+                grad_c, grad_r, dpo_loss, margin = anchored_dpo_pair_gradients(
+                    chosen_logp=c_val,
+                    rejected_logp=r_val,
+                    ref_chosen_logp=ref_c,
+                    ref_rejected_logp=ref_r,
+                    chosen_tokens=c_tokens,
+                    beta=beta,
+                    anchor_weight=anchor_weight,
+                )
+                ((grad_c / accumulation) * c_lp).backward()
+                del c_out, c_lp, c_nll
+
+                r_out = model(input_ids=r_batch["input_ids"], attention_mask=r_batch["attention_mask"])
+                r_lp, _, _ = sequence_logprob_and_nll(r_out.logits, r_batch["labels"], torch)
+                ((grad_r / accumulation) * r_lp).backward()
+                del r_out, r_lp
+
+                dpo_losses.append(dpo_loss)
+                anchor_losses.append(anchor_val)
+                margins.append(margin)
+                if margin > 0:
+                    wins += 1
+
+                if step_idx % accumulation == 0 or step_idx == len(indices):
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in model.parameters() if p.requires_grad], max_norm=1.0
+                    )
+                    optimizer.step()
+                    completed_steps += 1
+                    optimizer.zero_grad(set_to_none=True)
+
+            history.append({
+                "epoch": epoch + 1,
+                "pairs": len(indices),
+                "meanDpoLoss": sum(dpo_losses) / max(1, len(dpo_losses)),
+                "meanAnchorNll": sum(anchor_losses) / max(1, len(anchor_losses)),
+                "meanRewardMargin": sum(margins) / max(1, len(margins)),
+                "rewardAccuracy": wins / max(1, len(indices)),
+            })
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return history, completed_steps
+    finally:
+        for module, prob in saved_dropouts:
+            module.p = prob
 
 
 def _is_qwen4_architecture(tokenizer: Any) -> bool:
@@ -1229,6 +1460,7 @@ def validate_contract(contract: dict[str, Any]) -> dict[str, Any]:
         )
     if contract.get("recipe", {}).get("optimization", {}).get("loss") != "assistant-tokens-only":
         raise ValueError("trainer requires assistant-token-only loss")
+    validate_preference_optimization(contract)
     if contract.get("recipe", {}).get("includeVisionTowerInAdapter") is not False:
         raise ValueError("stage-zero adapter cannot target the vision tower")
     if contract.get("execution", {}).get("liveInferenceEndpointMutable") is not False:
@@ -1240,6 +1472,40 @@ def validate_contract(contract: dict[str, Any]) -> dict[str, Any]:
     if model_class is not None and architecture is not None and model_class != architecture:
         raise ValueError("recipe.modelClass must match base.architecture")
     return initialization
+
+
+def validate_preference_optimization(contract: dict[str, Any]) -> dict[str, Any] | None:
+    pref = contract.get("recipe", {}).get("preferenceOptimization")
+    pref_file = contract.get("dataset", {}).get("preferenceTrainingFile")
+    if pref is None:
+        if pref_file is not None:
+            raise ValueError("dataset.preferenceTrainingFile requires recipe.preferenceOptimization")
+        return None
+    if not isinstance(pref, dict) or pref.get("method") != "anchored-dpo":
+        raise ValueError('preferenceOptimization.method must be "anchored-dpo"')
+    epochs = pref.get("epochs")
+    if isinstance(epochs, bool) or not isinstance(epochs, int) or not (1 <= epochs <= 5):
+        raise ValueError("preferenceOptimization.epochs must be an integer 1..5")
+    for key, low, high in (
+        ("beta", 0.01, 2.0),
+        ("anchorWeight", 0.0, 2.0),
+        ("learningRate", 1e-7, 5e-4),
+    ):
+        val = pref.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (low <= float(val) <= high):
+            raise ValueError(f"preferenceOptimization.{key} must be in [{low}, {high}]")
+    accum = pref.get("gradientAccumulationSteps")
+    if isinstance(accum, bool) or not isinstance(accum, int) or not (1 <= accum <= 64):
+        raise ValueError("preferenceOptimization.gradientAccumulationSteps must be 1..64")
+    if not isinstance(pref_file, dict):
+        raise ValueError("preferenceOptimization requires dataset.preferenceTrainingFile")
+    _require_sha256(pref_file.get("sha256"), "preferenceTrainingFile.sha256")
+    rows = pref_file.get("rows")
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError("preferenceTrainingFile.rows must be a positive integer")
+    if not isinstance(pref_file.get("path"), str) or not pref_file["path"].strip():
+        raise ValueError("preferenceTrainingFile.path is required")
+    return pref
 
 
 def validate_dataset(manifest: dict[str, Any], contract: dict[str, Any]) -> None:
