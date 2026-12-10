@@ -6,7 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { FileEventStore, OrganismKernel, StrategyGeneArchive } from "../src/index.ts";
+import {
+  deriveLearningSelectionSnapshot,
+  FileEventStore,
+  OrganismKernel,
+  StrategyGeneArchive,
+  validateLearningSelectionSnapshot,
+} from "../src/index.ts";
 import { AllowListHostGate } from "./helpers.ts";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -33,11 +39,27 @@ test("committed trace bundles that still say `version` import without being reje
   assert.equal(active.summary.admittedGenes, 0);
 });
 
-test("an imported bundle replays into the same admitted genes after restart", () => {
-  const { output } = importBundle("verified-qwen-swarm-seed-genes-v1");
+test("an imported bundle replays into the same admitted genes after restart and publishes verified snapshot procedures", () => {
+  const { output, summary } = importBundle("verified-qwen-swarm-seed-genes-v1");
+  assert.equal(summary.recordedOutcomes, 3);
+  const events = new FileEventStore(output).events();
   const archive = new StrategyGeneArchive(new AllowListHostGate());
-  archive.replay(new FileEventStore(output).events());
+  archive.replay(events);
   assert.equal(archive.list().length, 3);
+
+  const derived = deriveLearningSelectionSnapshot({
+    events,
+    id: "snapshot-seed-genes",
+    compatibleRuntimes: [
+      { modelId: "qwen4-35b-a3b-q6-128k", adapterArtifactSha256: null, runtimeRevision: "b1297300" },
+    ],
+    tokenBound: 4096,
+    now: new Date("2026-12-10T04:00:00Z"),
+  });
+  assert.equal(derived.chain.genes, 3);
+  assert.equal(derived.chain.published, 3);
+  assert.equal(derived.chain.withheld, 0);
+  validateLearningSelectionSnapshot(derived.snapshot);
 });
 
 test("every committed research event log replays its admitted genes into a fresh kernel", () => {

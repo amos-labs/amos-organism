@@ -392,3 +392,44 @@ test("within-family split trains every task family with episode-disjoint holdout
   assert.ok(compiled.manifest.counts.realBusinessTrainingExamples >= 4);
   assert.equal(compiled.manifest.counts.realEpisodeUpsample, 4);
 });
+
+test("realEpisodeUpsample never inflates synthetic sleep-cycle harvested pairs even when sourceClass is internal-authorized", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "amos-no-synthetic-upsample-"));
+  const store = await openSwarmLearningStore(dir);
+  for (const [fIdx, family] of ["family-a", "family-b", "family-c"].entries()) {
+    for (let i = 0; i < 6; i += 1) {
+      const id = `sleep-ep-${fIdx}-${i}`;
+      const example = createAmosSystemTrainingExample(exampleInput(`sleep-ex-${fIdx}-${i}`, id, family));
+      const digest = await store.putBlob(`${JSON.stringify(example)}\n`);
+      await store.recordEpisode(createSwarmLearningEpisode({
+        id,
+        treatmentId: "amos-native-harvested-pairs-v1",
+        partition: "operations",
+        task: { source: "amos-curriculum-grading", name: family, ref: `sc:${fIdx}:${i}`, checksum: null },
+        model: { provider: "amos", name: "qwen4-35b-a3b", agent: "amos-graded-substrate", agentVersion: "1", sharedBackbone: true },
+        execution: { status: "completed", startedAt: "2026-12-09T00:00:00Z", finishedAt: "2026-12-09T00:00:01Z", exception: null },
+        verifier: { kind: "amos-executable-contract-verifier", status: "passed", score: 1, evidenceRefs: [`v:${id}`] },
+        artifacts: [{ ref: `a:${id}`, kind: "amos-harvested-pair", status: "collected", digest }],
+        traces: [{ ref: `blob:sha256:${digest}/example.json`, kind: "amos-system-training-example", status: "collected", digest }],
+        ecology: { ref: `e:${id}`, digest, status: "completed", agentCount: 1, assignmentCount: 1 },
+        curriculumSignals: [family],
+        dataPolicy: {
+          sourceClass: "internal-authorized",
+          trainingApproved: true,
+          permittedUses: ["training", "evaluation"],
+          contaminationTags: []
+        }
+      }));
+    }
+  }
+  const compiled = await compileAmosNativeTrainingDataset({
+    store,
+    plan,
+    splitStrategy: "within-family",
+    realEpisodeUpsample: 4
+  });
+  assert.equal(compiled.ready, true);
+  assert.equal(compiled.manifest.counts.realBusinessTrainingExamples, 0);
+  // 3 families * (floor(6 * 0.7) = 4 train episodes) = 12 rows, NOT 48!
+  assert.equal(compiled.manifest.counts.trainingExamples, 12);
+});

@@ -24,10 +24,12 @@ if (!eventsPath || !outPath || all("--runtime").length === 0) {
   process.exit(2);
 }
 const now = new Date();
+const rawTokenBound = option("--token-bound");
 const { snapshot, chain } = deriveLearningSelectionSnapshot({
   events: new FileEventStore(eventsPath).events(),
   id: option("--id") ?? `snapshot-${now.toISOString().replace(/[-:.]/g, "").slice(0, 15)}Z`,
   compatibleRuntimes: all("--runtime").map(parseRuntimePin),
+  ...(rawTokenBound !== null ? { tokenBound: Number(rawTokenBound) } : {}),
   validForMs: Number(option("--valid-hours", "6")) * 60 * 60 * 1000,
   now
 });

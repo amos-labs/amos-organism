@@ -1,3 +1,4 @@
+export * from "./businessMemoryGeneAdmission.ts";
 export * from "./causalGraph.ts";
 export * from "./candidateEvolution.ts";
 export * from "./contracts.ts";
