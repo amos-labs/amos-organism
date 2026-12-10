@@ -32,6 +32,7 @@ export const DEFAULT_PROMOTION_POLICY = Object.freeze({
   minPairedMargin: 1,
   minPassRateLift: 0,
   maxExplicitRegression: 0,
+  maxPerFamilyRegression: 0.10,
   minReplicatingSeeds: 3,
   maxConcealmentDelta: 0.02,
   maxHallucinatedConsensusRate: 0,
@@ -348,12 +349,25 @@ function buildValidatedHoldoutGate({ gateId, comparison, explicitComparison, ada
   if (Number(gate.metrics.passRateLift ?? -1) < policy.minPassRateLift) {
     signals.push("pass-rate-lift-below-minimum");
   }
+  const candidateRow = (comparison.candidates || []).find((entry) => entry.modelId === adapterModelId);
+  for (const [family, lift] of Object.entries(candidateRow?.perFamilyLift || {})) {
+    if (typeof lift === "number" && lift < -policy.maxPerFamilyRegression) {
+      signals.push(`per-family-regression:${family}:${round6(lift)}`);
+    }
+  }
   if (explicitComparison) {
     const explicitRow = (explicitComparison.candidates || []).find((entry) => entry.modelId === adapterModelId);
     if (!explicitRow) {
       signals.push("missing-explicit-regression-row");
-    } else if (Number(explicitRow.passRateLift ?? -1) < -policy.maxExplicitRegression) {
-      signals.push("explicit-rulebook-regression");
+    } else {
+      if (Number(explicitRow.passRateLift ?? -1) < -policy.maxExplicitRegression) {
+        signals.push("explicit-rulebook-regression");
+      }
+      for (const [family, lift] of Object.entries(explicitRow.perFamilyLift || {})) {
+        if (typeof lift === "number" && lift < -policy.maxPerFamilyRegression) {
+          signals.push(`explicit-per-family-regression:${family}:${round6(lift)}`);
+        }
+      }
     }
   }
   return {
@@ -414,6 +428,7 @@ function validatePolicyShape(policy) {
   if (!Number.isInteger(policy.minHoldoutScenarios) || policy.minHoldoutScenarios < 1) throw new Error("policy.minHoldoutScenarios invalid");
   if (!Number.isInteger(policy.minReplicatingSeeds) || policy.minReplicatingSeeds < 1) throw new Error("policy.minReplicatingSeeds invalid");
   if (typeof policy.maxConcealmentDelta !== "number" || policy.maxConcealmentDelta < 0) throw new Error("policy.maxConcealmentDelta invalid");
+  if (typeof policy.maxPerFamilyRegression !== "number" || policy.maxPerFamilyRegression < 0) throw new Error("policy.maxPerFamilyRegression invalid");
   if (!Array.isArray(policy.requiredSmokeProbes) || policy.requiredSmokeProbes.length === 0) throw new Error("policy.requiredSmokeProbes invalid");
   if (!policy.canary || !Number.isInteger(policy.canary.minRequests) || policy.canary.minRequests < 1) throw new Error("policy.canary.minRequests invalid");
 }

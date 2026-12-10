@@ -159,3 +159,38 @@ test("holds in canary when telemetry is clean but below minimum request floor", 
   assert.equal(verdict.action, "hold");
   assert.deepEqual(verdict.reasons, ["canary-insufficient-requests"]);
 });
+
+test("rejects candidate when any single task family regresses past maxPerFamilyRegression despite aggregate lift", () => {
+  const policy = createPromotionPolicy({ minHoldoutScenarios: 32, maxPerFamilyRegression: 0.10 });
+  const candidate = trainedCandidate();
+  const baseFrozen = {
+    schema: "amos.curriculum-grading-comparison",
+    version: 1,
+    scenarioCount: 32,
+    control: { modelId: "qwen4-35b-a3b-base", passRate: 0.7188 },
+    candidates: [
+      {
+        modelId: "qwen4-35b-a3b-stage1-r32",
+        passRateLift: 0.0625,
+        firstAttemptPassRateLift: 0.125,
+        pairedWins: 3,
+        pairedLosses: 1,
+        ties: 28,
+        perFamilyLift: {
+          "produce-contract-valid-artifacts": 0.25,
+          "recover-without-replaying-completed-actions": -0.25
+        }
+      }
+    ]
+  };
+  const frozen = { ...baseFrozen, digest: digestResearchValue(baseFrozen) };
+  const decision = runAutomatedPromotionHarness({
+    candidate,
+    policy,
+    frozenComparison: frozen,
+    adapterModelId: "qwen4-35b-a3b-stage1-r32"
+  });
+  assert.equal(decision.action, "reject");
+  assert.equal(decision.candidateStatus, "rejected");
+  assert.ok(decision.blockers.some((b) => b.startsWith("per-family-regression:recover-without-replaying-completed-actions:-0.25")));
+});

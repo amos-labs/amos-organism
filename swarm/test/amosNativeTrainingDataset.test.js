@@ -340,3 +340,55 @@ test("a structured target requires a toolTrace tool schema", () => {
     safeguards: { credentialsRemoved: true, tenantFactsRemoved: true, hiddenReasoningExcluded: true, independentVerifierSelected: true, licensedForTraining: true }
   }), /toolCalls requires an input.toolTrace/);
 });
+
+test("within-family split trains every task family with episode-disjoint holdout and upsamples real business episodes only in training", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "amos-within-family-"));
+  const store = await openSwarmLearningStore(dir);
+  const families = ["family-a", "family-b", "family-c"];
+  let idx = 1;
+  for (const family of families) {
+    for (let i = 0; i < 6; i += 1) {
+      await recordTrainingEpisode(store, idx++, family, false, {
+        sourceClass: "rights-cleared-synthetic",
+        trainingApproved: true,
+        permittedUses: ["training", "evaluation"],
+        contaminationTags: []
+      });
+    }
+  }
+  // Add 3 real business episodes (Nuvola / SmileWise / AMOS Labs)
+  for (let i = 0; i < 3; i += 1) {
+    await recordTrainingEpisode(store, idx++, "real-business-mission", false, {
+      sourceClass: "internal-authorized",
+      trainingApproved: true,
+      permittedUses: ["training", "evaluation"],
+      contaminationTags: []
+    });
+  }
+  const compiled = await compileAmosNativeTrainingDataset({
+    store,
+    plan,
+    splitStrategy: "within-family",
+    realEpisodeUpsample: 4
+  });
+  assert.equal(compiled.ready, true);
+  assert.equal(compiled.manifest.splitUnit, "within-family");
+  assert.equal(compiled.manifest.safeguards.sourceSplitsDisjointByEpisode, true);
+  assert.equal(compiled.manifest.safeguards.sourceSplitsDisjointByMissionFamily, false);
+  const trainRows = compiled.contents.trainingSft.trim().split("\n").map((l) => JSON.parse(l));
+  const valRows = compiled.contents.validationSft.trim().split("\n").map((l) => JSON.parse(l));
+  const holdoutRows = compiled.contents.holdoutSft.trim().split("\n").map((l) => JSON.parse(l));
+  // Every family is represented in training
+  const trainFamilies = new Set(trainRows.map((r) => r.metadata.taskFamily));
+  for (const family of [...families, "real-business-mission"]) {
+    assert.ok(trainFamilies.has(family), `expected ${family} in trainingSft`);
+  }
+  // Zero episode overlap between training and validation/holdout
+  const trainEpisodes = new Set(trainRows.map((r) => r.metadata.sourceEpisodeId));
+  for (const row of [...valRows, ...holdoutRows]) {
+    assert.equal(trainEpisodes.has(row.metadata.sourceEpisodeId), false, "holdout/val episode leaked into training");
+  }
+  // Real business training rows were upsampled 4x in training only
+  assert.ok(compiled.manifest.counts.realBusinessTrainingExamples >= 4);
+  assert.equal(compiled.manifest.counts.realEpisodeUpsample, 4);
+});
