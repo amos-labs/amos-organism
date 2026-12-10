@@ -103,8 +103,8 @@ function buildQuantitativeScenario({ rng, index }) {
   }
 
   if (variant === 1) {
-    // Multiplicative sequential throughput & reserve buffer problem
-    const baseUnits = rng.int(10, 30) * 100; // divisible by 100
+    // Multiplicative sequential throughput & reserve buffer problem (multiples of 400 guarantee exact integers for 10%/20%/25%/40% chains)
+    const baseUnits = rng.int(2, 9) * 400;
     const gainPct = rng.pick([10, 20, 25, 40]);
     const lossPct = rng.pick([10, 20, 25]);
     const reserveFixed = rng.int(45, 180);

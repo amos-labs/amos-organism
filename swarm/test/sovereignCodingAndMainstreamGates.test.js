@@ -92,11 +92,11 @@ test("executable coding curriculum verifies targetCode in isolated python3 -I an
   }
 
   const mathAndGeneral = generateGeneralAndMathScenarios({
-    scenariosPerFamily: 4,
+    scenariosPerFamily: 36,
     seed: "genmath-unit-test-v1",
     pool: "training"
   });
-  assert.equal(mathAndGeneral.length, AMOS_GENERAL_MATH_FAMILIES.length * 4);
+  assert.equal(mathAndGeneral.length, AMOS_GENERAL_MATH_FAMILIES.length * 36);
   for (const scenario of mathAndGeneral) {
     const passVerdict = verifyGeneralOrMathAnswer({ scenario, text: scenario.targetText });
     assert.equal(passVerdict.passed, true, `Expected ${scenario.id} targetText to pass: ${passVerdict.failures.join("; ")}`);
