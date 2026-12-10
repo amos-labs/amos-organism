@@ -1534,14 +1534,36 @@ def verify_embedded_digest(value: dict[str, Any], label: str) -> None:
         raise ValueError(f"{label} digest does not match its contents")
 
 
+_PY_SCI_NUMBER_IN_JSON = re.compile(
+    r'(?<=[:\[,])(-?\d+(?:\.\d+)?)e([+-])0*(\d+)(?=[,\]\}])'
+)
+
+
+def _ecma_json_numbers(serialized: str) -> str:
+    """Match ECMAScript JSON.stringify float formatting (fixed-point for 1e-6 <= |x| < 1e-4,
+    no zero-padded exponent digits for |x| < 1e-6 or |x| >= 1e21)."""
+
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        sign = match.group(2)
+        exp = int(match.group(3))
+        if sign == "-" and exp in (5, 6):
+            val = float(raw)
+            return f"{val:.16f}".rstrip("0").rstrip(".")
+        return f"{match.group(1)}e{sign}{exp}"
+
+    return _PY_SCI_NUMBER_IN_JSON.sub(_replace, serialized)
+
+
 def digest_value(value: Any) -> str:
-    encoded = json.dumps(
+    serialized = json.dumps(
         value,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
         allow_nan=False,
-    ).encode("utf-8")
+    )
+    encoded = _ecma_json_numbers(serialized).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 

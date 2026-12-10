@@ -1361,6 +1361,12 @@ class Qwen4MoeTrainerTests(unittest.TestCase):
         self.assertGreater(margin, 0.0)
         self.assertGreater(dpo_loss, 0.0)
 
+    def test_digest_value_matches_ecmascript_small_learning_rate_floats(self):
+        # JS JSON.stringify({lr: 2e-5, micro: 1e-6, tiny: 1e-7}) == '{"lr":0.00002,"micro":0.000001,"tiny":1e-7}'
+        import hashlib
+        expected = hashlib.sha256(b'{"lr":0.00002,"micro":0.000001,"tiny":1e-7}').hexdigest()
+        self.assertEqual(TRAINER.digest_value({"tiny": 1e-7, "lr": 2e-5, "micro": 1e-6}), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
