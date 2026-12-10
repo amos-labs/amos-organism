@@ -1221,6 +1221,35 @@ class Qwen4MoeTrainerTests(unittest.TestCase):
         self.assertTrue(m4.input_grads)
         self.assertEqual(m4.ckpt_kwargs, {"use_reentrant": False})
 
+    def test_validate_dataset_accepts_within_family_episode_disjoint_safeguard(self):
+        manifest = {
+            "schema": TRAINER.DATASET_SCHEMA,
+            "status": "qualified",
+            "splitUnit": "within-family",
+            "safeguards": {
+                "publicBenchmarksExcluded": True,
+                "trainingApprovalRequired": True,
+                "sourceSplitsDisjointByMissionFamily": False,
+                "sourceSplitsDisjointByEpisode": True,
+            },
+        }
+        manifest["digest"] = TRAINER.digest_value(manifest)
+        contract = {
+            "dataset": {
+                "manifestDigest": manifest["digest"],
+                "safeguards": dict(manifest["safeguards"]),
+            }
+        }
+        TRAINER.validate_dataset(manifest, contract)
+        # Still fails closed if sourceSplitsDisjointByEpisode is missing/false
+        bad = dict(manifest)
+        del bad["digest"]
+        bad["safeguards"] = dict(manifest["safeguards"], sourceSplitsDisjointByEpisode=False)
+        bad["digest"] = TRAINER.digest_value(bad)
+        bad_contract = {"dataset": {"manifestDigest": bad["digest"], "safeguards": dict(bad["safeguards"])}}
+        with self.assertRaises(ValueError):
+            TRAINER.validate_dataset(bad, bad_contract)
+
 
 if __name__ == "__main__":
     unittest.main()
