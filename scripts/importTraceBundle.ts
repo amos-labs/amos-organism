@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { digest } from "../src/digest.ts";
-import { FileEventStore } from "../src/eventStore.ts";
+import { FileEventStore, type EventStore, type OrganismEvent, type OrganismEventProposal } from "../src/eventStore.ts";
 import type { HostGate, HostReceipt } from "../src/host.ts";
 import { StrategyGeneArchive } from "../src/strategyGenes.ts";
 import { TraceIntake, type AmosAwsTrace } from "../src/traceIntake.ts";
@@ -36,15 +36,34 @@ export function isSupportedTraceBundle(bundle: TraceBundle): boolean {
 }
 
 class BundleGate implements HostGate {
-  readonly #receipts: ReadonlyMap<string, HostReceipt>;
+  readonly #receipts = new Map<string, HostReceipt>();
 
   constructor(receipts: readonly HostReceipt[]) {
-    this.#receipts = new Map(receipts.map((receipt) => [receipt.id, receipt]));
+    for (const receipt of receipts) this.#receipts.set(receipt.id, receipt);
+  }
+
+  allow(receipt: HostReceipt): HostReceipt {
+    this.#receipts.set(receipt.id, receipt);
+    return receipt;
   }
 
   verify(receipt: HostReceipt): boolean {
     return JSON.stringify(this.#receipts.get(receipt.id)) === JSON.stringify(receipt);
   }
+}
+
+function appendIdempotent(store: EventStore, proposal: OrganismEventProposal): OrganismEvent {
+  const existing = store.get(proposal.id);
+  if (existing === undefined) return store.append(proposal);
+  if (
+    existing.type !== proposal.type
+    || existing.missionId !== proposal.missionId
+    || existing.authority !== proposal.authority
+    || digest(existing.payload) !== digest(proposal.payload)
+  ) {
+    throw new Error(`Conflicting organism event retry: ${proposal.id}`);
+  }
+  return existing;
 }
 
 const [inputArgument, outputArgument] = process.argv.slice(2);
@@ -72,23 +91,122 @@ const genes = new StrategyGeneArchive(gate);
 genes.replay(store.events());
 const intake = new TraceIntake(gate, store, genes);
 const results = bundle.entries.map((entry) => intake.ingest(entry.trace, entry.receipt));
+let recordedOutcomes = 0;
+
 for (const [index, result] of results.entries()) {
-  if (result.geneCandidate === null) continue;
-  const trialId = bundle.entries[index]?.trace.trialId;
-  const approval = bundle.approvals?.find((item) => item.trialId === trialId);
-  if (!approval) continue;
-  const expectedApprovalDigest = digest({
-    candidateId: result.geneCandidate.id,
-    evidenceRefs: result.geneCandidate.evidenceRefs,
-  });
-  if (
-    approval.receipt.kind !== "gene-approved" ||
-    approval.receipt.payloadDigest !== expectedApprovalDigest
-  ) {
-    throw new Error(`Gene approval digest mismatch for ${trialId}`);
+  const entry = bundle.entries[index];
+  if (!entry) continue;
+  const { trace } = entry;
+
+  if (result.geneCandidate !== null) {
+    const approval = bundle.approvals?.find((item) => item.trialId === trace.trialId);
+    if (approval) {
+      const expectedApprovalDigest = digest({
+        candidateId: result.geneCandidate.id,
+        evidenceRefs: result.geneCandidate.evidenceRefs,
+      });
+      if (
+        approval.receipt.kind !== "gene-approved" ||
+        approval.receipt.payloadDigest !== expectedApprovalDigest
+      ) {
+        throw new Error(`Gene approval digest mismatch for ${trace.trialId}`);
+      }
+      const admitted = intake.admit(result.geneCandidate, approval.receipt);
+      // Record the founding host-verified outcome that proved this candidate so
+      // read-only snapshot replay publishes the gene with real verified evidence.
+      if (
+        result.classification === "verified"
+        && trace.outcome.kind === "verified-success"
+        && trace.verifier?.status === "pass"
+        && trace.verifier.evidenceRefs.length > 0
+      ) {
+        const quality = Math.max(0, Math.min(1, Number(trace.outcome.score ?? 1)));
+        const verificationReceipt = gate.allow({
+          id: `trace-verified-outcome-${approval.receipt.id}`,
+          missionId: trace.runId,
+          kind: "official-verification",
+          issuedAt: trace.finishedAt,
+          payloadDigest: digest({
+            geneId: admitted.id,
+            trialId: trace.trialId,
+            verifierEvidenceRefs: trace.verifier.evidenceRefs,
+            score: quality,
+          }),
+          authority: "host",
+        });
+        const outcome = genes.recordOutcome(
+          {
+            geneId: admitted.id,
+            missionId: trace.runId,
+            verifiedQuality: quality,
+            fitnessVested: quality,
+            verifierOutcome: "pass",
+          },
+          verificationReceipt,
+        );
+        appendIdempotent(store, {
+          id: `gene:outcome:${trace.runId}:${admitted.id}:${verificationReceipt.id}`,
+          type: "gene.outcome-recorded",
+          missionId: trace.runId,
+          occurredAt: trace.finishedAt,
+          authority: "host",
+          hostReceiptId: verificationReceipt.id,
+          payload: { outcome },
+        });
+        recordedOutcomes += 1;
+      }
+    }
   }
-  intake.admit(result.geneCandidate, approval.receipt);
+
+  // Settle any already-admitted genes expressed on this trace.
+  const expressedIds = [...new Set(trace.expressedGeneIds ?? [])].sort();
+  for (const geneId of expressedIds) {
+    const known = genes.list().some((g) => g.id === geneId);
+    if (!known) continue;
+    const verifierOutcome = result.classification === "verified"
+      ? "pass" as const
+      : trace.outcome.kind === "verified-failure"
+        ? "fail" as const
+        : "uncredited" as const;
+    const quality = verifierOutcome === "pass"
+      ? Math.max(0, Math.min(1, Number(trace.outcome.score ?? 1)))
+      : 0;
+    const verificationReceipt = gate.allow({
+      id: `trace-expressed-outcome-${entry.receipt.id}-${geneId}`,
+      missionId: trace.runId,
+      kind: "official-verification",
+      issuedAt: trace.finishedAt,
+      payloadDigest: digest({
+        geneId,
+        trialId: trace.trialId,
+        verifierOutcome,
+        score: quality,
+      }),
+      authority: "host",
+    });
+    const outcome = genes.recordOutcome(
+      {
+        geneId,
+        missionId: trace.runId,
+        verifiedQuality: quality,
+        fitnessVested: quality,
+        verifierOutcome,
+      },
+      verificationReceipt,
+    );
+    appendIdempotent(store, {
+      id: `gene:outcome:${trace.runId}:${geneId}:${verificationReceipt.id}`,
+      type: "gene.outcome-recorded",
+      missionId: trace.runId,
+      occurredAt: trace.finishedAt,
+      authority: "host",
+      hostReceiptId: verificationReceipt.id,
+      payload: { outcome },
+    });
+    recordedOutcomes += 1;
+  }
 }
+
 process.stdout.write(`${JSON.stringify({
   output,
   imported: results.length,
@@ -96,5 +214,6 @@ process.stdout.write(`${JSON.stringify({
   negative: results.filter((result) => result.classification === "negative").length,
   geneCandidates: results.filter((result) => result.geneCandidate !== null).length,
   admittedGenes: genes.list().length,
+  recordedOutcomes,
   events: store.events().length,
 }, null, 2)}\n`);

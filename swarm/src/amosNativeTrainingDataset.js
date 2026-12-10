@@ -7,6 +7,45 @@ export const AMOS_SYSTEM_TRAINING_EXAMPLE_SCHEMA = "amos.system-training-example
 export const AMOS_NATIVE_DATASET_SCHEMA = "amos.native-qwen-dataset";
 export const AMOS_NATIVE_DATASET_VERSION = 1;
 
+export const SYNTHETIC_CURRICULUM_TREATMENT_IDS = new Set([
+  "amos-native-stage0-curriculum-v1",
+  "amos-native-stage1-curriculum-v1",
+  "amos-native-harvested-pairs-v1",
+  "amos-owned-qwen-swarm-curriculum-v1",
+  "terminal-bench-holographic-swarm-v1"
+]);
+
+export const SYNTHETIC_CURRICULUM_TASK_SOURCES = new Set([
+  "amos-owned-deterministic-curriculum",
+  "amos-owned-generated-curriculum",
+  "amos-owned-mission-curriculum",
+  "amos-curriculum",
+  "amos-curriculum-grading",
+  "amos-phase-probe"
+]);
+
+/**
+ * True only for genuine internal or customer operational episodes (Platform
+ * Missions, amosd CompanyBrain traces, micro-business verified operations),
+ * never for synthetic curriculum or sleep-cycle curriculum-grading harvests
+ * even when they carry `sourceClass: "internal-authorized"`.
+ */
+export function isRealBusinessEpisode(episode) {
+  const sourceClass = episode?.dataPolicy?.sourceClass;
+  if (sourceClass !== "internal-authorized" && sourceClass !== "customer-authorized") {
+    return false;
+  }
+  const treatmentId = String(episode?.treatmentId || "");
+  if (SYNTHETIC_CURRICULUM_TREATMENT_IDS.has(treatmentId) || treatmentId.startsWith("harbor-")) {
+    return false;
+  }
+  const taskSource = String(episode?.task?.source || "");
+  if (SYNTHETIC_CURRICULUM_TASK_SOURCES.has(taskSource)) {
+    return false;
+  }
+  return true;
+}
+
 const TARGET_KINDS = new Set([
   "tool-call",
   "retrieved-tool-call",
@@ -102,9 +141,7 @@ export async function compileAmosNativeTrainingDataset({
       )
       .sort((left, right) => left.digest.localeCompare(right.digest));
     const eligible = evaluationEligible(episode);
-    const isRealBusiness =
-      episode.dataPolicy?.sourceClass === "internal-authorized" ||
-      episode.dataPolicy?.sourceClass === "customer-authorized";
+    const isRealBusiness = isRealBusinessEpisode(episode);
     for (const reference of references) {
       const parsed = JSON.parse((await store.readBlob(reference.digest)).toString("utf8"));
       const example = validateAmosSystemTrainingExample(parsed);

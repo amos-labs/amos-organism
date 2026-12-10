@@ -20,9 +20,10 @@ COPY package.json package-lock.json tsconfig.json ./
 COPY src ./src
 COPY scripts ./scripts
 COPY contracts ./contracts
+COPY research/imports/verified-qwen-swarm-seed-genes-v1.json ./research/imports/
 COPY swarm/src ./swarm/src
 COPY swarm/scripts ./swarm/scripts
-COPY swarm/benchmarks/amos-tool-catalog-v1.json swarm/benchmarks/swarm-qwen-adapter-training-v1.json swarm/benchmarks/qwen38-27b-training-checkpoint-v1.json swarm/benchmarks/swarm-organism-owned-missions-v1.json swarm/benchmarks/swarm-organism-owned-verifiers-v1.json ./swarm/benchmarks/
+COPY swarm/benchmarks/amos-tool-catalog-v1.json swarm/benchmarks/swarm-qwen-adapter-training-v1.json swarm/benchmarks/qwen38-27b-training-checkpoint-v1.json swarm/benchmarks/swarm-organism-owned-missions-v1.json swarm/benchmarks/swarm-organism-owned-verifiers-v1.json swarm/benchmarks/business-memory-procedures-harvested-qwen-2026-09-04.json swarm/benchmarks/business-memory-procedures-harvested-opus-2026-09-04.json ./swarm/benchmarks/
 RUN useradd --create-home --uid 10002 organism && chown -R organism:organism /opt/amos-organism
 USER organism
 ENTRYPOINT ["node"]
