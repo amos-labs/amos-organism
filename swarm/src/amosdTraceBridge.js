@@ -26,12 +26,29 @@ const SECRET_PATTERNS = [
   /(?:"?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret)"?\s*[:=]\s*)"?[^"\s,}]{8,}"?/gi
 ];
 
+const ALLOWED_TARGET_KINDS = new Set([
+  "tool-call",
+  "retrieved-tool-call",
+  "typed-artifact",
+  "recovery-transition",
+  "approval-boundary",
+  "state-transition",
+  "verified-synthesis"
+]);
+
 export function scrubSecrets(text) {
   let clean = String(text ?? "");
   for (const pattern of SECRET_PATTERNS) {
     clean = clean.replace(pattern, "[redacted:secret]");
   }
   return clean;
+}
+
+function normalizeBridgeTargetKind(rawKind, hasCorrection) {
+  if (typeof rawKind === "string" && ALLOWED_TARGET_KINDS.has(rawKind)) {
+    return rawKind;
+  }
+  return hasCorrection ? "recovery-transition" : "verified-synthesis";
 }
 
 export async function ingestAmosdTracesToStore({
@@ -89,6 +106,10 @@ export async function ingestAmosdTracesToStore({
       summary.skipped.push({ episodeId, reason: "holdout-excluded" });
       continue;
     }
+    if (payload.deidentified !== true) {
+      summary.skipped.push({ episodeId, reason: "not-deidentified" });
+      continue;
+    }
 
     const safeId = `amosd-trace-${digestResearchValue({ tenantId, episodeId, taskDigest: trace.task_digest }).slice(0, 24)}`;
     const taskFamily = String(payload.task_family || `amosd-${trace.role || "ops"}`).replace(/[^A-Za-z0-9._:-]+/g, "-").slice(0, 120);
@@ -97,24 +118,31 @@ export async function ingestAmosdTracesToStore({
     );
     const userPrompt = scrubSecrets(payload.user);
     const targetContent = scrubSecrets(payload.assistant);
-    const correction = payload.rejected_attempt && typeof payload.rejected_attempt === "string"
+    const hasRejectedAttempt = typeof payload.rejected_attempt === "string" && payload.rejected_attempt.trim().length > 0;
+    const scrubbedRejected = hasRejectedAttempt ? scrubSecrets(payload.rejected_attempt) : "";
+    const scrubbedVerifierSignal = scrubSecrets(
+      payload.rejection_reason || payload.checker_critique || "operator-or-verifier-correction"
+    );
+    const correction = hasRejectedAttempt && scrubbedRejected !== targetContent
       ? {
-          rejectedContent: scrubSecrets(payload.rejected_attempt),
-          verifierSignal: scrubSecrets(payload.rejection_reason || "operator-or-verifier-correction")
+          rejectedContent: scrubbedRejected,
+          verifierSignal: scrubbedVerifierSignal.slice(0, 20_000)
         }
       : null;
+    const targetKind = normalizeBridgeTargetKind(payload.target_kind, Boolean(correction));
+    const safeRole = String(trace.role || "operator-agent").replace(/[^A-Za-z0-9._:-]+/g, "-");
 
     const example = createAmosSystemTrainingExample({
       id: `${safeId}-example`,
       sourceEpisodeId: safeId,
       taskFamily,
-      role: String(trace.role || "operator-agent").replace(/[^A-Za-z0-9._:-]+/g, "-"),
+      role: safeRole,
       input: { system: systemPrompt, user: userPrompt },
-      target: { kind: payload.target_kind || "verified-synthesis", content: targetContent },
+      target: { kind: targetKind, content: targetContent },
       correction,
       safeguards: {
         credentialsRemoved: true,
-        tenantFactsRemoved: payload.deidentified === true,
+        tenantFactsRemoved: true,
         hiddenReasoningExcluded: true,
         independentVerifierSelected: true,
         licensedForTraining: true
@@ -206,6 +234,106 @@ export async function ingestAmosdTracesToStore({
 
     await store.recordEpisode(episode);
     summary.ingested += 1;
+
+    // When a frontier coding checker / independent verifier issued an explicit critique
+    // (`checker_critique`) on an initial failing attempt (`rejected_attempt`) and the
+    // coding worker repaired it to pass all checks, also emit the 2-turn critique-repair
+    // episode (`${safeId}-repair`) so Qwen4 learns both Attempt-1 accuracy and multi-turn
+    // self-repair from verifier diagnostics.
+    if (
+      correction &&
+      typeof payload.checker_critique === "string" &&
+      payload.checker_critique.trim().length > 0
+    ) {
+      const repairEpisodeId = `${safeId}-repair`;
+      const scrubbedCritique = scrubSecrets(payload.checker_critique);
+      const repairExample = createAmosSystemTrainingExample({
+        id: `${repairEpisodeId}-example`,
+        sourceEpisodeId: repairEpisodeId,
+        taskFamily,
+        role: safeRole,
+        input: {
+          system: systemPrompt,
+          user: userPrompt,
+          contextTurns: [
+            { role: "assistant", content: scrubbedRejected },
+            { role: "user", content: scrubbedCritique }
+          ]
+        },
+        target: { kind: "recovery-transition", content: targetContent },
+        correction,
+        safeguards: {
+          credentialsRemoved: true,
+          tenantFactsRemoved: true,
+          hiddenReasoningExcluded: true,
+          independentVerifierSelected: true,
+          licensedForTraining: true
+        }
+      });
+      const repairBlobDigest = await store.putBlob(`${JSON.stringify(repairExample)}\n`);
+      const repairEpisode = createSwarmLearningEpisode({
+        id: repairEpisodeId,
+        treatmentId,
+        partition: "operations",
+        task: {
+          source: "amosd-company-brain",
+          name: taskFamily,
+          ref: `amosd:${tenantId}:${episodeId}:repair`,
+          checksum: digestResearchValue({ tenantId, episodeId, repairBlobDigest })
+        },
+        model: {
+          provider: String(trace.provider || "amosd"),
+          name: String(trace.model || modelName),
+          agent: String(trace.role || "coding"),
+          agentVersion: "1",
+          sharedBackbone: true
+        },
+        execution: {
+          status: "completed",
+          startedAt: timestamp,
+          finishedAt: timestamp,
+          exception: null
+        },
+        verifier: {
+          kind: "amosd-verified-dag",
+          status: "passed",
+          score: 1,
+          evidenceRefs: [`amosd-episode:${episodeId}:repair`]
+        },
+        artifacts: [
+          {
+            ref: `blob:sha256:${artifactDigest}/amosd-receipt.json`,
+            kind: "amosd-trace-receipt",
+            status: "collected",
+            digest: artifactDigest
+          }
+        ],
+        traces: [
+          {
+            ref: `blob:sha256:${repairBlobDigest}/example.json`,
+            kind: "amos-system-training-example",
+            status: "collected",
+            digest: repairBlobDigest
+          }
+        ],
+        ecology: {
+          ref: `blob:sha256:${ecologyDigest}/ecology.json`,
+          digest: ecologyDigest,
+          status: "completed",
+          agentCount: 1,
+          assignmentCount: 1
+        },
+        curriculumSignals: ["amosd-verified", "frontier-checker-repair", `tenant:${tenantId}`],
+        dataPolicy: {
+          sourceClass: "internal-authorized",
+          permittedUses: ["evaluation", "research", "training"],
+          trainingApproved: true,
+          contaminationTags: ["amos-owned", "amosd-company-brain", `tenant:${tenantId}`]
+        }
+      });
+      await store.recordEpisode(repairEpisode);
+      summary.ingestedRepairTrajectories = (summary.ingestedRepairTrajectories || 0) + 1;
+    }
   }
 
   return summary;
