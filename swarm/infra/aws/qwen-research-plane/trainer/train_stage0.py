@@ -1249,6 +1249,14 @@ def validate_dataset(manifest: dict[str, Any], contract: dict[str, Any]) -> None
     if manifest["digest"] != contract["dataset"]["manifestDigest"]:
         raise ValueError("dataset manifest digest does not match the training contract")
     for safeguard, value in contract["dataset"]["safeguards"].items():
+        if (
+            safeguard == "sourceSplitsDisjointByMissionFamily"
+            and manifest.get("splitUnit") == "within-family"
+            and manifest.get("safeguards", {}).get("sourceSplitsDisjointByEpisode") is True
+            and value is False
+            and manifest.get("safeguards", {}).get(safeguard) is False
+        ):
+            continue
         if value is not True or manifest.get("safeguards", {}).get(safeguard) is not True:
             raise ValueError(f"required dataset safeguard is absent: {safeguard}")
 
