@@ -173,17 +173,29 @@ export async function loadPlatformEventsFile(filePath) {
 /**
  * HTTP content fetcher backed by the Platform's operator export verb:
  * `GET {baseUrl}/api/v1/admin/learning/content?ref={ref}`
+ *
+ * Authenticates with `X-Admin-Key` (`AMOS__ADMIN__API_KEY` on Platform
+ * `src/routes/admin.rs`). Accepts `adminKey` or legacy `adminBearerToken`
+ * option names for caller compatibility.
  */
-export function createPlatformHttpContentFetcher({ baseUrl, adminBearerToken, fetchImpl = fetch }) {
+export function createPlatformHttpContentFetcher({
+  baseUrl,
+  adminKey = null,
+  adminBearerToken = null,
+  adminActor = "amos-organism-ingest",
+  fetchImpl = fetch
+}) {
   const origin = String(baseUrl || "").replace(/\/+$/, "");
+  const key = String(adminKey || adminBearerToken || "").trim();
   if (!origin) throw new Error("baseUrl is required");
-  if (!adminBearerToken) throw new Error("adminBearerToken is required");
+  if (!key) throw new Error("adminKey is required");
   return async function fetchContent(ref) {
     const url = `${origin}/api/v1/admin/learning/content?ref=${encodeURIComponent(ref)}`;
     const response = await fetchImpl(url, {
       method: "GET",
       headers: {
-        authorization: `Bearer ${adminBearerToken}`,
+        "x-admin-key": key,
+        "x-admin-actor": adminActor,
         accept: "application/json"
       }
     });

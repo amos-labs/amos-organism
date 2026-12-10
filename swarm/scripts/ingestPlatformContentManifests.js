@@ -11,7 +11,12 @@ const args = process.argv.slice(2);
 const eventsPath = resolve(required("--events"));
 const storePath = resolve(option("--store") || ".amos-agent/research/swarm-learning");
 const platformUrl = option("--platform-url") || process.env.AMOS_PLATFORM_URL;
-const adminToken = option("--admin-token") || process.env.AMOS_PLATFORM_ADMIN_TOKEN;
+const adminKey =
+  option("--admin-key")
+  || option("--admin-token")
+  || process.env.AMOS_ADMIN_API_KEY
+  || process.env.AMOS__ADMIN__API_KEY
+  || process.env.AMOS_PLATFORM_ADMIN_TOKEN;
 const allowedTenantsRaw = option("--tenants") || process.env.AMOS_LEARNING_ALLOWED_TENANTS || "";
 const modelName = option("--model") || process.env.AMOS_QWEN_SERVED_MODEL || "qwen4-35b-a3b-q6-128k";
 
@@ -21,9 +26,13 @@ const allowedTenantIds = allowedTenantsRaw
 
 const events = await loadPlatformEventsFile(eventsPath);
 const store = await openSwarmLearningStore(storePath);
+if (events.manifests.size === 0) {
+  console.log(JSON.stringify({ scannedManifests: 0, ingestedEpisodes: 0, ingestedExamples: 0, skipped: [] }, null, 2));
+  process.exit(0);
+}
 const fetchContent = createPlatformHttpContentFetcher({
   baseUrl: platformUrl,
-  adminBearerToken: adminToken
+  adminKey
 });
 
 const summary = await ingestPlatformManifestsToStore({
