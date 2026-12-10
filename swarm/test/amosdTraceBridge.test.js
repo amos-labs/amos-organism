@@ -48,7 +48,7 @@ test("scrubs credentials and ingests only consented verified amosd traces with t
         role: "executive_brief",
         task_digest: "ghi789",
         verifier_outcome: "passed",
-        checks: [{ node: "arithmetic", status: "passed" }],
+        checks: [{ node: "arithmetic", status: "passed" }, { node: "optional_slack_notify", status: "skipped" }],
         training_payload: {
           task_family: "nuvola-operating-judgment",
           user: "Weekly figures with token Bearer supersecrettoken123456: what is priority #1?",

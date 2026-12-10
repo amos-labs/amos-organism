@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { compileAmosNativeTrainingDataset } from "../src/amosNativeTrainingDataset.js";
 import {
+  createPlatformHttpContentFetcher,
   ingestPlatformManifestsToStore,
   parsePlatformEventsJsonl,
   PLATFORM_MISSION_WORKER_CONTRACT,
@@ -260,4 +261,26 @@ test("ingests iterative prospecting Missions whose outer event is experience-neg
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("createPlatformHttpContentFetcher authenticates with X-Admin-Key matching Platform AdminAuth", async () => {
+  let seenHeaders = null;
+  let seenUrl = null;
+  const fetcher = createPlatformHttpContentFetcher({
+    baseUrl: "https://app.amoslabs.com/",
+    adminKey: "test-admin-secret",
+    fetchImpl: async (url, init) => {
+      seenUrl = url;
+      seenHeaders = init.headers;
+      return {
+        ok: true,
+        json: async () => ({ ok: true })
+      };
+    }
+  });
+  await fetcher("amos-content://426b4297-73f3-45df-936a-dee3c263fa1b/abcd");
+  assert.ok(seenUrl.startsWith("https://app.amoslabs.com/api/v1/admin/learning/content?ref="));
+  assert.equal(seenHeaders["x-admin-key"], "test-admin-secret");
+  assert.equal(seenHeaders["x-admin-actor"], "amos-organism-ingest");
+  assert.equal("authorization" in seenHeaders, false);
 });

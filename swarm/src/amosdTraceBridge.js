@@ -72,8 +72,11 @@ export async function ingestAmosdTracesToStore({
       continue;
     }
     const checks = Array.isArray(trace.checks) ? trace.checks : [];
-    const allPassed = checks.length > 0 && checks.every((c) => c?.status === "completed" || c?.status === "passed");
-    if (!allPassed) {
+    const hasPassing = checks.some((c) => c?.status === "completed" || c?.status === "passed");
+    const allAcceptable = checks.length > 0 && checks.every(
+      (c) => c?.status === "completed" || c?.status === "passed" || c?.status === "skipped"
+    );
+    if (!hasPassing || !allAcceptable) {
       summary.skipped.push({ episodeId, reason: "incomplete-checks" });
       continue;
     }
