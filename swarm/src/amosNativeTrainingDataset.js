@@ -523,53 +523,121 @@ function splitByMissionFamily(examples, evaluationEligibleByDigest = new Map()) 
   return splits;
 }
 
+export function canonicalScenarioRootId(episodeId) {
+  return String(episodeId ?? "").trim().replace(/(?:-repair)+$/, "");
+}
+
 function splitWithinFamily(examples, evaluationEligibleByDigest = new Map()) {
   const byFamily = new Map();
   for (const example of examples) {
-    const bucket = byFamily.get(example.taskFamily) || new Map();
-    const epExamples = bucket.get(example.sourceEpisodeId) || [];
-    epExamples.push(example);
-    bucket.set(example.sourceEpisodeId, epExamples);
-    byFamily.set(example.taskFamily, bucket);
+    const list = byFamily.get(example.taskFamily) || [];
+    list.push(example);
+    byFamily.set(example.taskFamily, list);
   }
   const splits = { training: [], validation: [], holdout: [] };
-  for (const [family, episodesById] of [...byFamily.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const evalEligibleEpisodes = [];
-    for (const [episodeId, epExamples] of episodesById.entries()) {
-      const eligible = epExamples.every((ex) => evaluationEligibleByDigest.get(ex.digest) !== false);
-      if (!eligible) {
-        splits.training.push(...epExamples);
+  for (const [family, familyExamples] of [...byFamily.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    // Union-Find within each family by BOTH canonical root scenario ID (stripping -repair)
+    // AND opening user prompt hash so original scenarios, 2-turn verifier-repair variants,
+    // and sleep-cycle harvested pairs sharing the same opening user prompt NEVER land on
+    // opposite sides of training / validation / holdout.
+    const parent = familyExamples.map((_, idx) => idx);
+    const find = (x) => {
+      let cur = x;
+      while (parent[cur] !== cur) {
+        parent[cur] = parent[parent[cur]];
+        cur = parent[cur];
+      }
+      return cur;
+    };
+    const union = (a, b) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    };
+
+    const firstByRootId = new Map();
+    const firstByPromptHash = new Map();
+    for (const [idx, ex] of familyExamples.entries()) {
+      const rootId = canonicalScenarioRootId(ex.sourceEpisodeId);
+      if (firstByRootId.has(rootId)) {
+        union(firstByRootId.get(rootId), idx);
       } else {
-        evalEligibleEpisodes.push([episodeId, epExamples]);
+        firstByRootId.set(rootId, idx);
+      }
+      const promptHash = sha256(ex.input.user.trim());
+      if (firstByPromptHash.has(promptHash)) {
+        union(firstByPromptHash.get(promptHash), idx);
+      } else {
+        firstByPromptHash.set(promptHash, idx);
       }
     }
-    evalEligibleEpisodes.sort(([left], [right]) =>
+
+    const components = new Map();
+    for (const [idx, ex] of familyExamples.entries()) {
+      const root = find(idx);
+      const group = components.get(root) || [];
+      group.push(ex);
+      components.set(root, group);
+    }
+
+    const evalEligibleGroups = [];
+    for (const groupExamples of components.values()) {
+      const eligible = groupExamples.every((ex) => evaluationEligibleByDigest.get(ex.digest) !== false);
+      if (!eligible) {
+        splits.training.push(...groupExamples);
+      } else {
+        const canonicalGroupKey = groupExamples
+          .map((ex) => canonicalScenarioRootId(ex.sourceEpisodeId))
+          .sort((a, b) => a.localeCompare(b))[0];
+        evalEligibleGroups.push([canonicalGroupKey, groupExamples]);
+      }
+    }
+
+    evalEligibleGroups.sort(([left], [right]) =>
       sha256(`${family}:${left}`).localeCompare(sha256(`${family}:${right}`))
     );
-    const total = evalEligibleEpisodes.length;
+    const total = evalEligibleGroups.length;
     if (total < 3) {
-      for (const [, epExamples] of evalEligibleEpisodes) splits.training.push(...epExamples);
+      for (const [, groupExamples] of evalEligibleGroups) splits.training.push(...groupExamples);
       continue;
     }
     const trainCount = Math.max(1, Math.floor(total * 0.7));
     const valCount = Math.max(1, Math.floor(total * 0.15));
-    for (const [index, [, epExamples]] of evalEligibleEpisodes.entries()) {
+    for (const [index, [, groupExamples]] of evalEligibleGroups.entries()) {
       const target = index < trainCount
         ? "training"
         : index < trainCount + valCount
           ? "validation"
           : "holdout";
-      splits[target].push(...epExamples);
+      splits[target].push(...groupExamples);
     }
   }
   for (const values of Object.values(splits)) {
     values.sort((left, right) => left.digest.localeCompare(right.digest));
   }
-  for (const split of ["validation", "holdout"]) {
+  // Fail-closed post-conditions:
+  // 1) No training-only example reaches validation/holdout.
+  // 2) No canonical scenario root ID or opening user prompt spans across splits within a family.
+  const seenRootSplit = new Map();
+  const seenPromptSplit = new Map();
+  for (const split of ["training", "validation", "holdout"]) {
     for (const example of splits[split]) {
-      if (evaluationEligibleByDigest.get(example.digest) === false) {
+      if ((split === "validation" || split === "holdout") && evaluationEligibleByDigest.get(example.digest) === false) {
         throw new Error(`prohibited development/training-only example ${example.id} routed into ${split}`);
       }
+      const rootKey = `${example.taskFamily}::${canonicalScenarioRootId(example.sourceEpisodeId)}`;
+      const priorRootSplit = seenRootSplit.get(rootKey);
+      if (priorRootSplit && priorRootSplit !== split) {
+        throw new Error(`scenario root ${rootKey} leaked across ${priorRootSplit} and ${split}`);
+      }
+      seenRootSplit.set(rootKey, split);
+
+      const promptKey = `${example.taskFamily}::${sha256(example.input.user.trim())}`;
+      const priorPromptSplit = seenPromptSplit.get(promptKey);
+      if (priorPromptSplit && priorPromptSplit !== split) {
+        throw new Error(`opening user prompt for ${example.id} leaked across ${priorPromptSplit} and ${split}`);
+      }
+      seenPromptSplit.set(promptKey, split);
     }
   }
   return splits;

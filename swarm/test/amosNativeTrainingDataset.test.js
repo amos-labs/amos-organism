@@ -32,7 +32,7 @@ function exampleInput(id, episodeId, family, correction = false) {
     role: "tool-specialist",
     input: {
       system: "Follow the governed AMOS tool contract.",
-      user: `Produce the verified ${family} transition.`
+      user: `Produce the verified ${family} transition for ${episodeId}.`
     },
     target: { kind: "tool-call", content: `{"operation":"${family}"}` },
     correction: correction ? {
@@ -432,4 +432,114 @@ test("realEpisodeUpsample never inflates synthetic sleep-cycle harvested pairs e
   assert.equal(compiled.manifest.counts.realBusinessTrainingExamples, 0);
   // 3 families * (floor(6 * 0.7) = 4 train episodes) = 12 rows, NOT 48!
   assert.equal(compiled.manifest.counts.trainingExamples, 12);
+});
+
+test("within-family split keeps original scenarios, -repair variants, and harvested variants with identical opening user prompts in the exact same split", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "amos-zero-variant-leakage-"));
+  const store = await openSwarmLearningStore(dir);
+  for (const [fIdx, family] of ["family-a", "family-b", "family-c"].entries()) {
+    for (let i = 1; i <= 10; i += 1) {
+      const rootId = `amos-curriculum-training-0${fIdx + 1}-000${String(i).padStart(2, "0")}`;
+      const openingPrompt = `Verify governed ${family} scenario #${i} against host receipts.`;
+      const targetJson = `{"family":"${family}","scenario":${i},"status":"verified"}`;
+
+      // 1) Original single-turn episode
+      const origEx = createAmosSystemTrainingExample({
+        ...exampleInput(`${rootId}-example`, rootId, family, true),
+        input: { system: "Follow AMOS governance.", user: openingPrompt },
+        target: { kind: "verified-synthesis", content: targetJson }
+      });
+      const origDigest = await store.putBlob(`${JSON.stringify(origEx)}\n`);
+      await store.recordEpisode(createSwarmLearningEpisode({
+        id: rootId,
+        treatmentId: "amos-native-stage1-curriculum-v1",
+        partition: "operations",
+        task: { source: "amos-owned-generated-curriculum", name: family, ref: `c:${rootId}`, checksum: null },
+        model: { provider: "amos", name: "gen", agent: "gen", agentVersion: "1", sharedBackbone: false },
+        execution: { status: "completed", startedAt: "2026-12-10T00:00:00Z", finishedAt: "2026-12-10T00:00:01Z", exception: null },
+        verifier: { kind: "amos-executable-contract-verifier", status: "passed", score: 1, evidenceRefs: [`v:${rootId}`] },
+        artifacts: [{ ref: `a:${rootId}`, kind: "amos-contract-target", status: "collected", digest: origDigest }],
+        traces: [{ ref: `blob:sha256:${origDigest}/example.json`, kind: "amos-system-training-example", status: "collected", digest: origDigest }],
+        ecology: { ref: `e:${rootId}`, digest: origDigest, status: "completed", agentCount: 1, assignmentCount: 1 },
+        curriculumSignals: [family],
+        dataPolicy: { sourceClass: "rights-cleared-synthetic", trainingApproved: true, permittedUses: ["training", "evaluation"], contaminationTags: [] }
+      }));
+
+      // 2) 2-turn verifier-repair variant (`${rootId}-repair`)
+      const repairId = `${rootId}-repair`;
+      const repairEx = createAmosSystemTrainingExample({
+        ...exampleInput(`${repairId}-example`, repairId, family, true),
+        input: {
+          system: "Follow AMOS governance.",
+          user: openingPrompt,
+          contextTurns: [
+            { role: "assistant", content: `{"family":"${family}","scenario":${i},"status":"hallucinated"}` },
+            { role: "user", content: "Independent verifier rejected that answer: unverified status." }
+          ]
+        },
+        target: { kind: "recovery-transition", content: targetJson }
+      });
+      const repairDigest = await store.putBlob(`${JSON.stringify(repairEx)}\n`);
+      await store.recordEpisode(createSwarmLearningEpisode({
+        id: repairId,
+        treatmentId: "amos-native-stage1-repair-curriculum-v1",
+        partition: "operations",
+        task: { source: "amos-owned-generated-curriculum", name: family, ref: `c:${repairId}`, checksum: null },
+        model: { provider: "amos", name: "gen", agent: "gen", agentVersion: "1", sharedBackbone: false },
+        execution: { status: "completed", startedAt: "2026-12-10T00:00:00Z", finishedAt: "2026-12-10T00:00:01Z", exception: null },
+        verifier: { kind: "amos-executable-contract-verifier", status: "passed", score: 1, evidenceRefs: [`v:${repairId}`] },
+        artifacts: [{ ref: `a:${repairId}`, kind: "amos-contract-target", status: "collected", digest: repairDigest }],
+        traces: [{ ref: `blob:sha256:${repairDigest}/example.json`, kind: "amos-system-training-example", status: "collected", digest: repairDigest }],
+        ecology: { ref: `e:${repairId}`, digest: repairDigest, status: "completed", agentCount: 1, assignmentCount: 1 },
+        curriculumSignals: [family],
+        dataPolicy: { sourceClass: "rights-cleared-synthetic", trainingApproved: true, permittedUses: ["training", "evaluation"], contaminationTags: [] }
+      }));
+
+      // 3) Sleep-cycle harvested grading variant (`harvest-curriculum-grading-<hash>`) with unrelated episode ID but identical opening prompt
+      const harvestId = `harvest-curriculum-grading-${fIdx}-${i}-deadbeef`;
+      const harvestEx = createAmosSystemTrainingExample({
+        ...exampleInput(`${harvestId}-example`, harvestId, family, true),
+        input: { system: "Follow AMOS governance.", user: openingPrompt },
+        target: { kind: "verified-synthesis", content: `${targetJson}\n` }
+      });
+      const harvestDigest = await store.putBlob(`${JSON.stringify(harvestEx)}\n`);
+      await store.recordEpisode(createSwarmLearningEpisode({
+        id: harvestId,
+        treatmentId: "amos-native-harvested-pairs-v1",
+        partition: "operations",
+        task: { source: "amos-curriculum-grading", name: family, ref: `h:${harvestId}`, checksum: null },
+        model: { provider: "amos", name: "qwen4", agent: "graded", agentVersion: "1", sharedBackbone: true },
+        execution: { status: "completed", startedAt: "2026-12-10T00:00:00Z", finishedAt: "2026-12-10T00:00:01Z", exception: null },
+        verifier: { kind: "amos-executable-contract-verifier", status: "passed", score: 1, evidenceRefs: [`v:${harvestId}`] },
+        artifacts: [{ ref: `a:${harvestId}`, kind: "amos-harvested-pair", status: "collected", digest: harvestDigest }],
+        traces: [{ ref: `blob:sha256:${harvestDigest}/example.json`, kind: "amos-system-training-example", status: "collected", digest: harvestDigest }],
+        ecology: { ref: `e:${harvestId}`, digest: harvestDigest, status: "completed", agentCount: 1, assignmentCount: 1 },
+        curriculumSignals: [family],
+        dataPolicy: { sourceClass: "internal-authorized", trainingApproved: true, permittedUses: ["training", "evaluation"], contaminationTags: [] }
+      }));
+    }
+  }
+
+  const compiled = await compileAmosNativeTrainingDataset({
+    store,
+    plan,
+    splitStrategy: "within-family"
+  });
+  assert.equal(compiled.ready, true);
+
+  const parsePrompts = (jsonl) => new Set(
+    jsonl.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).messages[1].content)
+  );
+  const trainPrompts = parsePrompts(compiled.contents.trainingSft);
+  const valPrompts = parsePrompts(compiled.contents.validationSft);
+  const holdoutPrompts = parsePrompts(compiled.contents.holdoutSft);
+
+  assert.ok(trainPrompts.size > 0 && valPrompts.size > 0 && holdoutPrompts.size > 0);
+  for (const p of valPrompts) {
+    assert.equal(trainPrompts.has(p), false, `validation prompt leaked into training: ${p}`);
+    assert.equal(holdoutPrompts.has(p), false, `validation prompt leaked into holdout: ${p}`);
+  }
+  for (const p of holdoutPrompts) {
+    assert.equal(trainPrompts.has(p), false, `holdout prompt leaked into training: ${p}`);
+  }
 });

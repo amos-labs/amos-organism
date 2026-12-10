@@ -93,3 +93,85 @@ test("scrubs credentials and ingests only consented verified amosd traces with t
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("emits both 1-turn DPO and 2-turn frontier-checker repair trajectories for CLI coding traces and skips non-deidentified rows", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "amos-amosd-coding-repair-"));
+  try {
+    const store = await openSwarmLearningStore(join(dir, "store"));
+    const tracesPath = join(dir, "organism_traces.jsonl");
+    const amosLabs = "426b4297-73f3-45df-936a-dee3c263fa1b";
+
+    const lines = [
+      {
+        schema_version: "amos-organism-trace/v1",
+        episode_id: "unscrubbed-1",
+        tenant_id: amosLabs,
+        role: "coding",
+        task_digest: "bad111",
+        verifier_outcome: "passed",
+        checks: [{ node: "pytest", status: "passed" }],
+        training_payload: {
+          task_family: "amosd-coding-verified",
+          user: "Fix webhook bug",
+          assistant: "Fixed webhook.",
+          target_kind: "verified-patch-review",
+          deidentified: false
+        },
+        timestamp: 1796823050
+      },
+      {
+        schema_version: "amos-organism-trace/v1",
+        episode_id: "coding-repair-1",
+        tenant_id: amosLabs,
+        role: "coding",
+        provider: "amos-qwen",
+        model: "qwen4-35b-a3b",
+        task_digest: "fix999",
+        verifier_outcome: "passed",
+        checks: [{ node: "independent_verification_probe", status: "passed" }, { node: "pytest -q", status: "passed" }],
+        training_payload: {
+          task_family: "amosd-coding-verified",
+          user: "Handle empty Stripe Connect payout array without throwing IndexError.",
+          assistant: "Guarded empty payout array before indexing `payouts[0]` and verified probe + pytest.",
+          rejected_attempt: "Indexed `payouts[0]` directly without checking `if not payouts:`.",
+          rejection_reason: "Example exited 1. IndexError: list index out of range on empty payouts=[]",
+          checker_critique: "Independent verification. Empty payouts=[] should return None rather than raising IndexError.\nExample exited 1. IndexError: list index out of range",
+          target_kind: "verified-patch-review",
+          deidentified: true
+        },
+        timestamp: 1796823055
+      }
+    ].map((row) => JSON.stringify(row)).join("\n");
+    writeFileSync(tracesPath, `${lines}\n`, "utf8");
+
+    const summary = await ingestAmosdTracesToStore({
+      tracesPath,
+      store,
+      consentedTenantIds: [amosLabs]
+    });
+    assert.equal(summary.scanned, 2);
+    assert.equal(summary.ingested, 1);
+    assert.equal(summary.ingestedRepairTrajectories, 1);
+    assert.equal(summary.skipped.length, 1);
+    assert.equal(summary.skipped[0].reason, "not-deidentified");
+
+    const compiled = await compileAmosNativeTrainingDataset({
+      store,
+      plan: {
+        schema: "amos.swarm-substrate-adapter-training",
+        version: 1,
+        id: "test-coding-plan",
+        base: { model: "qwen4-35b-a3b-q6-128k" },
+        data: { minimumTrainingEpisodes: 1, minimumValidationEpisodes: 0, minimumHoldoutEpisodes: 0, minimumTaskFamilies: 1 }
+      },
+      splitStrategy: "within-family"
+    });
+    assert.equal(compiled.manifest.counts.examples, 2);
+    assert.equal(compiled.manifest.counts.preferencePairs, 2);
+    const sftRows = compiled.contents.trainingSft.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(sftRows.some((r) => r.messages.length === 3), true, "expected 1-turn SFT row");
+    assert.equal(sftRows.some((r) => r.messages.length === 5), true, "expected 2-turn frontier-checker repair SFT row");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
