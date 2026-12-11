@@ -38,6 +38,7 @@ import {
   createQwenPhaseProbeExecutor,
   createRealEpisodeIntakeExecutor,
   createSleepQueue,
+  lastStandingOrderErrors,
   lastStandingOrderRuns,
   sleepWorkFromCandidates,
   sleepWorkFromStandingOrders
@@ -231,6 +232,7 @@ do {
     ];
     standingWork = sleepWorkFromStandingOrders(JSON.parse(await readFile(standingOrdersPath, "utf8")), {
       lastRunAt: lastStandingOrderRuns(ledgerRecords),
+      lastErrorAt: lastStandingOrderErrors(ledgerRecords),
       kinds: enabledStandingKinds
     });
   }

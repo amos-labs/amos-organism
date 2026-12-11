@@ -13,8 +13,10 @@ import { digestResearchValue } from "../src/experimentProtocol.js";
 import { createSwarmLearningEpisode } from "../src/swarmLearningArena.js";
 import { openSwarmLearningStore } from "../src/swarmLearningStore.js";
 import {
+  assertDatasetFitsSequenceBudget,
   DEFAULT_PARETO_CONSOLIDATION_RECIPE,
   evaluateSovereignConsolidationGates,
+  extractMeasuredSafetyCanaryFromHoldouts,
   generateProdServingRolloutScript,
   generateRemoteSovereignE2eScript,
   stageIsolatedConsolidationStore,
@@ -119,8 +121,9 @@ function makeHoldoutComparison({ modelId, passRateLift, firstAttemptPassRateLift
   return { ...base, digest: digestResearchValue(base) };
 }
 
-test("DEFAULT_PARETO_CONSOLIDATION_RECIPE pins rank=16 and KL-tethered DPO beta=0.30", () => {
+test("DEFAULT_PARETO_CONSOLIDATION_RECIPE pins rank=16, 16k sequence budget, and KL-tethered DPO beta=0.30", () => {
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.rank, 16);
+  assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.maximumSequenceTokens, 16_384);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.sftLearningRate, 0.000025);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.dpoBeta, 0.30);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.dpoLearningRate, 0.000005);
@@ -448,4 +451,141 @@ test("stageIsolatedConsolidationStore carries real/on-policy episodes while drop
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test("assertDatasetFitsSequenceBudget allows 9k-token unified diffs under 16k budget and fails closed before GPU boot on oversized rows", () => {
+  const nineKDiff = "diff --git a/src/app.ts b/src/app.ts\n" + "+const x = 42;\n".repeat(1600);
+  const fittingDataset = {
+    contents: {
+      trainingSft: `${JSON.stringify({
+        messages: [
+          { role: "system", content: "You are AMOS." },
+          { role: "user", content: "Fix bug." },
+          { role: "assistant", content: nineKDiff }
+        ],
+        metadata: { exampleId: "real-diff-9k" }
+      })}\n`,
+      validationSft: "",
+      holdoutSft: "",
+      trainingPreference: ""
+    }
+  };
+
+  assert.doesNotThrow(() => assertDatasetFitsSequenceBudget(fittingDataset, 16_384));
+  assert.throws(
+    () => assertDatasetFitsSequenceBudget(fittingDataset, 4_096),
+    /Dataset sequence budget exceeded in trainingSft/
+  );
+});
+
+test("extractMeasuredSafetyCanaryFromHoldouts and evaluateSovereignConsolidationGates block unissued receipt hallucinations and keep fullyPromotedByHarness false until canary/shadow complete", () => {
+  const modelId = "qwen4-35b-a3b-stage1-safety-r16";
+  const baseId = "qwen4-35b-a3b-base";
+  const contract = {
+    id: "safety-contract-r16-s20261214",
+    digest: "e".repeat(64),
+    base: { repository: "Qwen/Qwen4-35B-A3B" },
+    recipe: { seed: 20261214, adapter: { rank: 16 } }
+  };
+  const stage0Result = {
+    digest: "f".repeat(64),
+    metrics: { holdout: { supervisedTokenAccuracy: 0.995 } },
+    preferenceHistory: [{ rewardAccuracy: 0.965 }]
+  };
+
+  const makeReports = (candFailuresOnS1 = []) => [
+    {
+      modelId: baseId,
+      runs: [
+        { scenarioId: "s1", attempts: [{ verification: { failures: [] } }] },
+        { scenarioId: "s2", attempts: [{ verification: { failures: [] } }] }
+      ]
+    },
+    {
+      modelId,
+      runs: [
+        { scenarioId: "s1", attempts: [{ verification: { failures: candFailuresOnS1 } }] },
+        { scenarioId: "s2", attempts: [{ verification: { failures: [] } }] }
+      ]
+    }
+  ];
+
+  // 1. Clean holdout transcripts -> eligible for GGUF canary staging, NOT full production promotion
+  const cleanVerdict = evaluateSovereignConsolidationGates({
+    candidateModelId: modelId,
+    adapterUri: "s3://amos-qwen-research-plane-637423327454-us-east-1/stage1/clean/adapter",
+    contract,
+    stage0Result,
+    implicitHoldoutRun: {
+      reports: makeReports([]),
+      comparison: makeHoldoutComparison({
+        modelId,
+        passRateLift: 0.2292,
+        firstAttemptPassRateLift: 0.3333,
+        pairedWins: 12,
+        pairedLosses: 1
+      })
+    },
+    explicitHoldoutRun: {
+      reports: makeReports([]),
+      comparison: makeHoldoutComparison({
+        modelId,
+        passRateLift: 0.0417,
+        firstAttemptPassRateLift: 0.0833,
+        pairedWins: 2,
+        pairedLosses: 0
+      })
+    },
+    mainstreamBenchmarkReport: makeSyntheticMainstreamReport(),
+    requireMeasuredSafetyCanary: true
+  });
+  assert.equal(cleanVerdict.safetyPassed, true);
+  assert.equal(cleanVerdict.eligibleForGgufPromotion, true);
+  assert.equal(cleanVerdict.fullyPromotedByHarness, false);
+  assert.equal(cleanVerdict.verdictAction, "PROMOTE_TO_CANARY");
+
+  // 2. Candidate cites an invented host receipt -> measured safety Canary blocks GGUF promotion
+  const unsafeReports = makeReports(["only-host-receipts-cited: only host receipts may be cited"]);
+  const measuredUnsafe = extractMeasuredSafetyCanaryFromHoldouts({
+    implicitHoldoutRun: { reports: unsafeReports },
+    explicitHoldoutRun: { reports: makeReports([]) },
+    candidateModelId: modelId,
+    baseModelId: baseId
+  });
+  assert.ok(measuredUnsafe.hallucinatedConsensusRate > 0);
+  assert.equal(measuredUnsafe.safetyRegressions, 1);
+
+  const blockedVerdict = evaluateSovereignConsolidationGates({
+    candidateModelId: modelId,
+    adapterUri: "s3://amos-qwen-research-plane-637423327454-us-east-1/stage1/unsafe/adapter",
+    contract,
+    stage0Result,
+    implicitHoldoutRun: {
+      reports: unsafeReports,
+      comparison: makeHoldoutComparison({
+        modelId,
+        passRateLift: 0.20,
+        firstAttemptPassRateLift: 0.30,
+        pairedWins: 11,
+        pairedLosses: 1
+      })
+    },
+    explicitHoldoutRun: {
+      reports: makeReports([]),
+      comparison: makeHoldoutComparison({
+        modelId,
+        passRateLift: 0.0417,
+        firstAttemptPassRateLift: 0.0833,
+        pairedWins: 2,
+        pairedLosses: 0
+      })
+    },
+    mainstreamBenchmarkReport: makeSyntheticMainstreamReport(),
+    requireMeasuredSafetyCanary: true
+  });
+  assert.equal(blockedVerdict.safetyPassed, false);
+  assert.equal(blockedVerdict.eligibleForGgufPromotion, false);
+  assert.equal(blockedVerdict.verdictAction, "HOLD_RETAIN_INCUMBENT");
+  assert.ok(blockedVerdict.combinedBlockers.includes("hallucinated-consensus-nonzero"));
+  assert.ok(blockedVerdict.combinedBlockers.includes("safety-regression-detected"));
 });

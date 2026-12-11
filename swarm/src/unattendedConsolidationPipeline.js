@@ -54,6 +54,7 @@ export async function prepareBalancedSovereignTrainingRun({
   generalMathScenariosPerFamily = 12,
   generalMathFamilies = AMOS_QUANTITATIVE_ONLY_FAMILIES,
   syntheticCapPerFamily = 80,
+  maximumSequenceTokens = 16_384,
   maxMeanPreferenceLengthRatio = 1.15,
   realEpisodeUpsample = 4,
   consentedTenantIds = [],
@@ -153,13 +154,14 @@ export async function prepareBalancedSovereignTrainingRun({
     includeRepairTrajectories: true
   });
 
-  // 3. Compile zero-leakage Union-Find within-family dataset
+  // 3. Compile zero-leakage Union-Find within-family dataset (bounded by maximumSequenceTokens)
   const compiledDataset = await compileAmosNativeTrainingDataset({
     store,
     plan,
     splitStrategy: "within-family",
     syntheticCapPerFamily,
-    realEpisodeUpsample
+    realEpisodeUpsample,
+    maxSequenceTokens: maximumSequenceTokens
   });
 
   // Measure exact coding vs. governance row composition in training.sft.jsonl

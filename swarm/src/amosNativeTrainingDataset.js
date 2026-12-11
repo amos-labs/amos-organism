@@ -119,7 +119,8 @@ export async function compileAmosNativeTrainingDataset({
   excludeTreatmentIds = [],
   splitStrategy = "mission-family",
   realEpisodeUpsample = 1,
-  syntheticCapPerFamily = null
+  syntheticCapPerFamily = null,
+  maxSequenceTokens = null
 }) {
   if (!store || typeof store.listEpisodes !== "function" || typeof store.readBlob !== "function") {
     throw new Error("An open swarm learning store is required");
@@ -132,6 +133,9 @@ export async function compileAmosNativeTrainingDataset({
   }
   if (syntheticCapPerFamily !== null && (!Number.isInteger(syntheticCapPerFamily) || syntheticCapPerFamily < 1 || syntheticCapPerFamily > 100_000)) {
     throw new Error("syntheticCapPerFamily must be null or an integer from 1 to 100000");
+  }
+  if (maxSequenceTokens !== null && (!Number.isInteger(maxSequenceTokens) || maxSequenceTokens < 512 || maxSequenceTokens > 32_768)) {
+    throw new Error("maxSequenceTokens must be null or an integer from 512 to 32768");
   }
   const trainingPlan = normalizePlan(plan, minimums);
   const excluded = new Set(Array.isArray(excludeTreatmentIds) ? excludeTreatmentIds.map(String) : []);
@@ -174,7 +178,16 @@ export async function compileAmosNativeTrainingDataset({
     }
   }
 
-  const uniqueExamples = deduplicateExamples(examples);
+  const allUniqueExamples = deduplicateExamples(examples);
+  let skippedOversizedExamples = 0;
+  const uniqueExamples =
+    maxSequenceTokens === null
+      ? allUniqueExamples
+      : allUniqueExamples.filter((example) => {
+          const fits = estimateExampleMaxSequenceTokens(example) <= maxSequenceTokens;
+          if (!fits) skippedOversizedExamples += 1;
+          return fits;
+        });
   const baseSplits = splitStrategy === "within-family"
     ? splitWithinFamily(uniqueExamples, evaluationEligibleByDigest)
     : splitByMissionFamily(uniqueExamples, evaluationEligibleByDigest);
@@ -192,12 +205,13 @@ export async function compileAmosNativeTrainingDataset({
     validationExamples: splits.validation.length,
     holdoutExamples: splits.holdout.length,
     preferencePairs: uniqueExamples.filter(({ correction }) => correction !== null).length,
-    ...(splitStrategy !== "mission-family" || realEpisodeUpsample > 1 || syntheticCapPerFamily !== null
+    ...(splitStrategy !== "mission-family" || realEpisodeUpsample > 1 || syntheticCapPerFamily !== null || skippedOversizedExamples > 0
       ? {
           realBusinessTrainingExamples,
           syntheticTrainingExamples: splits.training.length - realBusinessTrainingExamples,
           realEpisodeUpsample,
-          ...(syntheticCapPerFamily !== null ? { syntheticCapPerFamily } : {})
+          ...(syntheticCapPerFamily !== null ? { syntheticCapPerFamily } : {}),
+          ...(skippedOversizedExamples > 0 ? { skippedOversizedExamples, maxSequenceTokens } : {})
         }
       : {})
   };
@@ -787,6 +801,51 @@ function preferenceRow(example) {
       verifierSignal: example.correction.verifierSignal
     }
   };
+}
+
+/**
+ * Conservative upper-bound token estimator for Qwen4's chat-templated BPE
+ * tokenizer so oversized unified-diff / tool-trace rows are caught on the host
+ * before a cloud GPU is ever booted. Calibrated against exact `train_stage0.py`
+ * BPE counts (~1.35x safety headroom on dense unified diffs).
+ */
+export function estimateQwenSequenceTokensUpperBound(messages, tools = null) {
+  let tokens = 12;
+  if (Array.isArray(tools) && tools.length > 0) {
+    const toolsText = JSON.stringify(tools);
+    const toolParts = toolsText.match(/[A-Za-z]{1,5}|[0-9]{1,3}|[ \t]+\n?|\n|[^\sA-Za-z0-9]/g) || [];
+    tokens += 24 + toolParts.length;
+  }
+  for (const m of messages || []) {
+    tokens += 6;
+    const contentText = typeof m?.content === "string" ? m.content : m?.content == null ? "" : JSON.stringify(m.content);
+    const toolCallsText = m?.tool_calls ? JSON.stringify(m.tool_calls) : "";
+    for (const text of [contentText, toolCallsText]) {
+      if (!text) continue;
+      const parts = text.match(/[A-Za-z]{1,5}|[0-9]{1,3}|[ \t]+\n?|\n|[^\sA-Za-z0-9]/g) || [];
+      let count = 0;
+      for (const p of parts) {
+        if (/^[ \t]+$/.test(p)) count += 0.35;
+        else count += 1;
+      }
+      tokens += Math.ceil(count);
+    }
+  }
+  return tokens;
+}
+
+export function estimateExampleMaxSequenceTokens(example) {
+  const sft = sftRow(example);
+  let maxTokens = estimateQwenSequenceTokensUpperBound(sft.messages, sft.tools ?? null);
+  if (example.correction) {
+    const pref = preferenceRow(example);
+    maxTokens = Math.max(
+      maxTokens,
+      estimateQwenSequenceTokensUpperBound([...pref.prompt, ...pref.chosen]),
+      estimateQwenSequenceTokensUpperBound([...pref.prompt, ...pref.rejected])
+    );
+  }
+  return maxTokens;
 }
 
 function qualificationBlockers(counts, minimums) {

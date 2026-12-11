@@ -207,7 +207,10 @@ export const STANDING_ORDERS_SCHEMA = "amos.swarm-sleep-standing-orders";
  * item per due order per cycle. `lastRunAt` comes from the ledger, never from
  * the order file, so an operator cannot mark work done by editing it.
  */
-export function sleepWorkFromStandingOrders(ordersInput, { now = new Date(), lastRunAt = new Map(), kinds = STANDING_WORK_KINDS } = {}) {
+export function sleepWorkFromStandingOrders(
+  ordersInput,
+  { now = new Date(), lastRunAt = new Map(), lastErrorAt = new Map(), kinds = STANDING_WORK_KINDS } = {}
+) {
   const orders = validateStandingOrders(ordersInput);
   const items = [];
   const deferred = [];
@@ -222,6 +225,17 @@ export function sleepWorkFromStandingOrders(ordersInput, { now = new Date(), las
     if (current < dueAt) {
       deferred.push({ orderId: order.id, reason: `not due until ${new Date(dueAt).toISOString()}` });
       continue;
+    }
+    const lastErrored = lastErrorAt.get(order.id);
+    if (lastErrored && order.errorCooldownHours > 0) {
+      const cooldownUntil = Date.parse(lastErrored) + order.errorCooldownHours * 3_600_000;
+      if (current < cooldownUntil) {
+        deferred.push({
+          orderId: order.id,
+          reason: `error cooldown until ${new Date(cooldownUntil).toISOString()}`
+        });
+        continue;
+      }
     }
     const occurrence = previous ? Math.floor(current / 60_000) : 1;
     items.push(createStandingSleepWorkItem({ kind: order.kind, orderId: order.id, payload: order.payload, occurrence }));
@@ -242,8 +256,19 @@ export function validateStandingOrders(input) {
     if (!STANDING_WORK_KINDS.includes(order.kind)) throw new Error(`orders[${index}].kind is unsupported`);
     const hours = Number(order.minimumIntervalHours ?? 24);
     if (!Number.isFinite(hours) || hours < 0 || hours > 24 * 30) throw new Error(`orders[${index}].minimumIntervalHours is invalid`);
+    const defaultErrorCooldown = order.kind === "novelty-gated-consolidation" ? 0.5 : 0;
+    const errorCooldownHours = Number(order.errorCooldownHours ?? defaultErrorCooldown);
+    if (!Number.isFinite(errorCooldownHours) || errorCooldownHours < 0 || errorCooldownHours > 24 * 30) {
+      throw new Error(`orders[${index}].errorCooldownHours is invalid`);
+    }
     if (!order.payload || typeof order.payload !== "object") throw new Error(`orders[${index}].payload must be an object`);
-    return { id, kind: order.kind, minimumIntervalHours: hours, payload: order.payload };
+    return {
+      id,
+      kind: order.kind,
+      minimumIntervalHours: hours,
+      errorCooldownHours,
+      payload: order.payload
+    };
   });
   return { ...source, orders };
 }
@@ -259,6 +284,27 @@ export function lastStandingOrderRuns(records) {
     }
   }
   return last;
+}
+
+/**
+ * Derive each standing order's most recent trailing errored attempt (cleared
+ * automatically once a newer run of that order succeeds) so cloud consolidation
+ * orders back off cleanly instead of rebooting GPUs every poll interval.
+ */
+export function lastStandingOrderErrors(records) {
+  const lastSuccess = lastStandingOrderRuns(records);
+  const lastError = new Map();
+  for (const record of records) {
+    for (const task of record.tasks || []) {
+      const orderId = task.item?.orderId;
+      if (!orderId || task.status !== "errored") continue;
+      const succeededAt = lastSuccess.get(orderId);
+      if (succeededAt && succeededAt >= task.startedAt) continue;
+      const previous = lastError.get(orderId);
+      if (!previous || task.startedAt > previous) lastError.set(orderId, task.startedAt);
+    }
+  }
+  return lastError;
 }
 
 /**
