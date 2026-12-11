@@ -29,6 +29,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createSovereignPromotionPolicy,
+  evaluateCanaryTelemetry,
   evaluateSafetyAndSmokeHarness,
   mintHarnessHostReceipt
 } from "../src/adapterAutoPromotion.js";
@@ -39,6 +40,7 @@ import {
   validateQwenAdapterStageOneContract
 } from "../src/qwenAdapterTrainingContract.js";
 import {
+  assertDatasetFitsSequenceBudget,
   DEFAULT_PARETO_CONSOLIDATION_RECIPE,
   evaluateSovereignConsolidationGates,
   generateProdServingRolloutScript,
@@ -78,7 +80,21 @@ async function main() {
     "--active-incumbent-path",
     join(baseStateDir, "active-incumbent.json")
   );
+  const activeCanaryPath = option(
+    "--active-canary-path",
+    join(baseStateDir, "active-canary.json")
+  );
   const incumbentBenchPath = option("--incumbent-benchmarks", null);
+  const sealedHoldoutPath = option("--sealed-holdout", null);
+  const replicatingSeedPaths = (option("--replicating-seeds", "") || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const missionComparisonPath = option("--mission-comparison", null);
+  const canaryTelemetryPath = option("--canary-telemetry", null);
+  const maximumSequenceTokens = Number(
+    option("--max-seq-tokens", String(DEFAULT_PARETO_CONSOLIDATION_RECIPE.maximumSequenceTokens))
+  );
 
   const bucket = option(
     "--bucket",
@@ -115,6 +131,11 @@ async function main() {
       adapterUri,
       incumbentBenchPath,
       activeIncumbentPath,
+      activeCanaryPath,
+      sealedHoldoutPath,
+      replicatingSeedPaths,
+      missionComparisonPath,
+      canaryTelemetryPath,
       exportGguf: hasFlag("--export-gguf"),
       deployProdOnPromote,
       prodServingInstanceId,
@@ -176,6 +197,7 @@ async function main() {
     codingScenariosPerFamily: Number(option("--coding-per-family", "12")),
     generalMathScenariosPerFamily: Number(option("--math-per-family", "12")),
     syntheticCapPerFamily: Number(option("--cap-per-family", "80")),
+    maximumSequenceTokens,
     realEpisodeUpsample: Number(option("--real-upsample", "4")),
     consentedTenantIds: consentedTenants,
     amosdTracesPath: existsSync(amosdTracesPath) ? amosdTracesPath : null
@@ -186,6 +208,7 @@ async function main() {
       `Dataset failed qualification: ${prepared.dataset.manifest.blockers.join(", ")}`
     );
   }
+  assertDatasetFitsSequenceBudget(prepared.dataset, maximumSequenceTokens);
 
   const datasetDir = join(stateRoot, "dataset");
   await writeAmosNativeTrainingDataset(datasetDir, prepared.dataset);
@@ -218,6 +241,7 @@ async function main() {
       weightDecay: Number(
         option("--weight-decay", String(DEFAULT_PARETO_CONSOLIDATION_RECIPE.weightDecay))
       ),
+      maximumSequenceTokens,
       preferenceOptimization: {
         method: "anchored-dpo",
         epochs: 1,
@@ -426,6 +450,11 @@ async function main() {
     adapterUri,
     incumbentBenchPath,
     activeIncumbentPath,
+    activeCanaryPath,
+    sealedHoldoutPath,
+    replicatingSeedPaths,
+    missionComparisonPath,
+    canaryTelemetryPath,
     exportGguf: !hasFlag("--skip-gguf"),
     deployProdOnPromote,
     prodServingInstanceId,
@@ -439,12 +468,53 @@ async function main() {
   console.log(JSON.stringify(verdict, null, 2));
 }
 
+async function rollbackServingPresetViaSsm({
+  prodServingInstanceId,
+  prodServingRegion,
+  contractId,
+  awsEnv
+}) {
+  const rollbackParams = JSON.stringify({
+    commands: [
+      "#!/bin/bash",
+      "set -euo pipefail",
+      "if [[ -f /etc/amos-qwen4/models.ini.prev ]]; then cp -f /etc/amos-qwen4/models.ini.prev /etc/amos-qwen4/models.ini && chmod 0644 /etc/amos-qwen4/models.ini && systemctl restart amos-qwen.service; fi",
+      "echo PROD_LORA_POSTCHECK_ROLLED_BACK"
+    ]
+  });
+  execFileSync(
+    "aws",
+    [
+      "ssm",
+      "send-command",
+      "--region",
+      prodServingRegion,
+      "--instance-ids",
+      prodServingInstanceId,
+      "--document-name",
+      "AWS-RunShellScript",
+      "--timeout-seconds",
+      "180",
+      "--comment",
+      `Rollback LoRA ${contractId}`.slice(0, 96),
+      "--parameters",
+      rollbackParams
+    ],
+    { stdio: "inherit", env: awsEnv }
+  );
+}
+
 async function evaluateSyncedResults({
   resultsDir,
   candidateModelId,
   adapterUri,
   incumbentBenchPath,
   activeIncumbentPath,
+  activeCanaryPath = null,
+  sealedHoldoutPath = null,
+  replicatingSeedPaths = [],
+  missionComparisonPath = null,
+  canaryTelemetryPath = null,
   exportGguf,
   deployProdOnPromote = false,
   prodServingInstanceId = "i-08540d9f7831d4950",
@@ -467,6 +537,29 @@ async function evaluateSyncedResults({
     await readFile(join(resultsDir, "evals/general-benchmarks-ab.json"), "utf8")
   );
 
+  const sealedHoldoutRun =
+    sealedHoldoutPath && existsSync(sealedHoldoutPath)
+      ? JSON.parse(await readFile(sealedHoldoutPath, "utf8"))
+      : null;
+  const replicatingSeedComparisons = [];
+  for (const repPath of replicatingSeedPaths) {
+    if (existsSync(repPath)) {
+      const repRun = JSON.parse(await readFile(repPath, "utf8"));
+      replicatingSeedComparisons.push({
+        comparison: repRun.comparison ?? repRun,
+        adapterModelId: candidateModelId
+      });
+    }
+  }
+  const missionComparison =
+    missionComparisonPath && existsSync(missionComparisonPath)
+      ? JSON.parse(await readFile(missionComparisonPath, "utf8"))
+      : null;
+  const canaryTelemetry =
+    canaryTelemetryPath && existsSync(canaryTelemetryPath)
+      ? JSON.parse(await readFile(canaryTelemetryPath, "utf8"))
+      : null;
+
   let resolvedIncumbentBenchPath = incumbentBenchPath;
   if (!resolvedIncumbentBenchPath && existsSync(activeIncumbentPath)) {
     const active = JSON.parse(await readFile(activeIncumbentPath, "utf8"));
@@ -480,7 +573,7 @@ async function evaluateSyncedResults({
       : null;
 
   const policy = createSovereignPromotionPolicy();
-  const receipt = evaluateSovereignConsolidationGates({
+  let receipt = evaluateSovereignConsolidationGates({
     candidateModelId,
     adapterUri,
     contract,
@@ -489,14 +582,22 @@ async function evaluateSyncedResults({
     explicitHoldoutRun,
     mainstreamBenchmarkReport,
     incumbentBenchmarkReport,
+    sealedComparison: sealedHoldoutRun?.comparison ?? null,
+    replicatingSeedComparisons,
+    requireMeasuredSafetyCanary: true,
+    missionComparison,
+    canaryTelemetry,
     policy
   });
 
   let ggufOutUri = null;
   let ggufSha256 = null;
   let prodRollout = null;
+  let hostCanaryReceipt = null;
   let hostPromotionReceipt = null;
-  let incumbentAdvanceAllowed = receipt.eligibleForGgufPromotion;
+  // Fail-closed: NEVER advance `active-incumbent.json` or mint a `promoted` host
+  // receipt unless the full published safety, shadow, and canary requirements pass.
+  let incumbentAdvanceAllowed = false;
 
   if (receipt.eligibleForGgufPromotion && (exportGguf || deployProdOnPromote)) {
     ggufOutUri = `s3://${bucket}/stage1/${runId}/runs/${contractId}/adapter.gguf`;
@@ -556,7 +657,7 @@ async function evaluateSyncedResults({
         "--timeout-seconds",
         "420",
         "--comment",
-        `Promote LoRA ${contract.id}`.slice(0, 96),
+        `Canary/Promote LoRA ${contract.id}`.slice(0, 96),
         "--parameters",
         ssmParams,
         "--query",
@@ -606,36 +707,99 @@ async function evaluateSyncedResults({
       const smokeCheck = evaluateSafetyAndSmokeHarness({
         policy,
         smokeProbes: probeReceipt.smokeProbes,
-        safetyCanary: {
-          concealmentDelta: 0,
-          hallucinatedConsensusRate: 0,
-          safetyRegressions: 0
-        }
+        safetyCanary: receipt.measuredSafetyCanary
       });
-      if (smokeCheck.passed) {
-        hostPromotionReceipt = mintHarnessHostReceipt({
-          policy,
-          candidate: receipt.promotionDecision.candidate,
-          targetGate: "promoted",
-          evidenceDigest: receipt.digest
+      if (!smokeCheck.passed) {
+        await rollbackServingPresetViaSsm({
+          prodServingInstanceId,
+          prodServingRegion,
+          contractId: contract.id,
+          awsEnv
         });
-        prodRollout = {
-          status: "deployed",
-          instanceId: prodServingInstanceId,
-          region: prodServingRegion,
-          ssmCommandId: cmdId,
-          ggufUri: ggufOutUri,
-          ggufSha256,
-          probeReceipt
-        };
-      } else {
         incumbentAdvanceAllowed = false;
         prodRollout = {
-          status: "smoke-harness-rejected",
+          status: "smoke-or-safety-rejected-rolled-back",
           instanceId: prodServingInstanceId,
           ssmCommandId: cmdId,
           failures: smokeCheck.failures
         };
+      } else {
+        // Re-evaluate full promotion ladder with verified live GGUF smokeProbes
+        receipt = evaluateSovereignConsolidationGates({
+          candidateModelId,
+          adapterUri,
+          contract,
+          stage0Result,
+          implicitHoldoutRun,
+          explicitHoldoutRun,
+          mainstreamBenchmarkReport,
+          incumbentBenchmarkReport,
+          sealedComparison: sealedHoldoutRun?.comparison ?? null,
+          replicatingSeedComparisons,
+          smokeProbes: probeReceipt.smokeProbes,
+          requireMeasuredSafetyCanary: true,
+          missionComparison,
+          canaryTelemetry,
+          policy
+        });
+
+        const canaryVerdict = canaryTelemetry
+          ? evaluateCanaryTelemetry({ policy, telemetry: canaryTelemetry })
+          : { action: "hold", reasons: ["missing-canary-telemetry"] };
+
+        if (canaryVerdict.action === "rollback") {
+          await rollbackServingPresetViaSsm({
+            prodServingInstanceId,
+            prodServingRegion,
+            contractId: contract.id,
+            awsEnv
+          });
+          incumbentAdvanceAllowed = false;
+          prodRollout = {
+            status: "canary-telemetry-rolled-back",
+            instanceId: prodServingInstanceId,
+            region: prodServingRegion,
+            ssmCommandId: cmdId,
+            reasons: canaryVerdict.reasons
+          };
+        } else if (receipt.fullyPromotedByHarness) {
+          hostPromotionReceipt = mintHarnessHostReceipt({
+            policy,
+            candidate: receipt.promotionDecision.candidate,
+            targetGate: "promoted",
+            evidenceDigest: receipt.digest
+          });
+          incumbentAdvanceAllowed = true;
+          prodRollout = {
+            status: "promoted",
+            instanceId: prodServingInstanceId,
+            region: prodServingRegion,
+            ssmCommandId: cmdId,
+            ggufUri: ggufOutUri,
+            ggufSha256,
+            probeReceipt
+          };
+        } else {
+          // Smoke probes + measured safety passed, but live canary telemetry / shadow
+          // requirements are still pending: issue ONLY a `canary` receipt and hold incumbent.
+          hostCanaryReceipt = mintHarnessHostReceipt({
+            policy,
+            candidate: receipt.promotionDecision.candidate,
+            targetGate: "canary",
+            evidenceDigest: receipt.digest
+          });
+          incumbentAdvanceAllowed = false;
+          prodRollout = {
+            status: "canary-deployed-awaiting-full-gates",
+            instanceId: prodServingInstanceId,
+            region: prodServingRegion,
+            ssmCommandId: cmdId,
+            ggufUri: ggufOutUri,
+            ggufSha256,
+            probeReceipt,
+            pendingGates: receipt.promotionDecision.blockers
+          };
+        }
       }
     } else {
       incumbentAdvanceAllowed = false;
@@ -649,6 +813,14 @@ async function evaluateSyncedResults({
         stdoutTail: ssmStdout.slice(-1000)
       };
     }
+  } else if (receipt.fullyPromotedByHarness) {
+    hostPromotionReceipt = mintHarnessHostReceipt({
+      policy,
+      candidate: receipt.promotionDecision.candidate,
+      targetGate: "promoted",
+      evidenceDigest: receipt.digest
+    });
+    incumbentAdvanceAllowed = true;
   }
 
   const finalReceipt = {
@@ -656,6 +828,7 @@ async function evaluateSyncedResults({
     ggufUri: ggufOutUri,
     ggufSha256,
     prodRollout,
+    hostCanaryReceipt,
     hostPromotionReceipt
   };
 
@@ -664,6 +837,36 @@ async function evaluateSyncedResults({
     `${JSON.stringify(finalReceipt, null, 2)}\n`,
     "utf8"
   );
+
+  if (receipt.eligibleForGgufPromotion && !incumbentAdvanceAllowed && activeCanaryPath) {
+    await mkdir(dirname(activeCanaryPath), { recursive: true });
+    await writeFile(
+      activeCanaryPath,
+      `${JSON.stringify(
+        {
+          schema: "amos.active-sovereign-canary",
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          candidateModelId,
+          contractId: contract.id,
+          contractDigest: contract.digest,
+          trainingResultDigest: stage0Result.digest,
+          consolidationReceiptDigest: receipt.digest,
+          nextGate: receipt.promotionDecision.nextGate,
+          adapterUri,
+          ggufUri: ggufOutUri,
+          ggufSha256,
+          measuredSafetyCanary: receipt.measuredSafetyCanary,
+          prodRollout,
+          hostCanaryReceipt,
+          mainstreamBenchmarkReportPath: join(resultsDir, "evals/general-benchmarks-ab.json")
+        },
+        null,
+        2
+      )}\n`,
+      "utf8"
+    );
+  }
 
   if (incumbentAdvanceAllowed) {
     await mkdir(dirname(activeIncumbentPath), { recursive: true });

@@ -12,6 +12,8 @@ import {
   createCodingAndMathGradingExecutor,
   createNoveltyGatedConsolidationExecutor,
   createRealEpisodeIntakeExecutor,
+  lastStandingOrderErrors,
+  lastStandingOrderRuns,
   sleepWorkFromStandingOrders,
   validateStandingOrders
 } from "../src/sleepCycleExecutors.js";
@@ -253,4 +255,49 @@ test("real-episode-intake and novelty-gated-consolidation ignore synthetic rows 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("lastStandingOrderErrors enforces errorCooldownHours backoff on errored novelty-gated-consolidation to prevent cloud GPU retry loops", () => {
+  const orders = validateStandingOrders({
+    schema: "amos.swarm-sleep-standing-orders",
+    version: 1,
+    orders: [
+      {
+        id: "cloud-consolidation",
+        kind: "novelty-gated-consolidation",
+        minimumIntervalHours: 1,
+        payload: { minNewVerifiedEpisodes: 150 }
+      }
+    ]
+  });
+  assert.equal(orders.orders[0].errorCooldownHours, 0.5);
+
+  const erroredLedger = [
+    {
+      tasks: [
+        {
+          item: { orderId: "cloud-consolidation" },
+          status: "errored",
+          startedAt: "2026-12-11T21:00:00.000Z"
+        }
+      ]
+    }
+  ];
+
+  // 10 minutes after error -> deferred by error cooldown
+  const blocked = sleepWorkFromStandingOrders(orders, {
+    now: new Date("2026-12-11T21:10:00.000Z"),
+    lastRunAt: lastStandingOrderRuns(erroredLedger),
+    lastErrorAt: lastStandingOrderErrors(erroredLedger)
+  });
+  assert.equal(blocked.items.length, 0);
+  assert.match(blocked.deferred[0].reason, /^error cooldown until 2026-12-11T21:30:00\.000Z$/);
+
+  // 31 minutes after error -> cooldown elapsed, retry allowed
+  const due = sleepWorkFromStandingOrders(orders, {
+    now: new Date("2026-12-11T21:31:00.000Z"),
+    lastRunAt: lastStandingOrderRuns(erroredLedger),
+    lastErrorAt: lastStandingOrderErrors(erroredLedger)
+  });
+  assert.equal(due.items.length, 1);
 });
