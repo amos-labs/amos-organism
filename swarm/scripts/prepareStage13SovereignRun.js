@@ -25,8 +25,8 @@ function option(flag, fallback = null) {
 const hasFlag = (flag) => process.argv.includes(flag);
 
 async function main() {
-  const runId = option("--run-id", "stage1-3-qwen4-sovereign-20261210");
-  const seed = Number(option("--seed", "20261211"));
+  const runId = option("--run-id", "stage1-4-qwen4-sovereign-20261211");
+  const seed = Number(option("--seed", "20261214"));
   const rank = Number(option("--rank", "32"));
   const contractId = `${runId}-r${rank}-s${seed}`;
   const stateRoot = option(
@@ -85,10 +85,10 @@ async function main() {
     generationId: runId,
     trainingSeed: `${runId}-train-seed-${seed}`,
     blindHoldoutSeed: `${runId}-blind-holdout-${seed + 99}`,
-    governanceScenariosPerFamily: Number(option("--gov-per-family", "24")),
-    codingScenariosPerFamily: Number(option("--coding-per-family", "48")),
-    generalMathScenariosPerFamily: Number(option("--math-per-family", "36")),
-    syntheticCapPerFamily: Number(option("--cap-per-family", "64")),
+    governanceScenariosPerFamily: Number(option("--gov-per-family", "28")),
+    codingScenariosPerFamily: Number(option("--coding-per-family", "12")),
+    generalMathScenariosPerFamily: Number(option("--math-per-family", "12")),
+    syntheticCapPerFamily: Number(option("--cap-per-family", "80")),
     realEpisodeUpsample: Number(option("--real-upsample", "4")),
     consentedTenantIds: consentedTenants,
     amosdTracesPath: existsSync(amosdTracesPath) ? amosdTracesPath : null
@@ -162,7 +162,8 @@ async function main() {
         anchorWeight: 0.25,
         learningRate: 0.00002,
         microBatchSize: 1,
-        gradientAccumulationSteps: 8
+        gradientAccumulationSteps: 8,
+        lengthNormalized: true
       }
     })
   );

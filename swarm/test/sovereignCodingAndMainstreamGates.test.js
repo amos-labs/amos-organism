@@ -89,6 +89,11 @@ test("executable coding curriculum verifies targetCode in isolated python3 -I an
     const rejectedVerdict = verifyCodingCurriculumAnswer({ scenario, codeText: scenario.rejectedCode });
     assert.equal(rejectedVerdict.passed, false, `Expected ${scenario.id} rejectedCode to fail`);
     assert.ok(rejectedVerdict.failureDetail.length > 0);
+    const ratio = scenario.targetCode.length / Math.max(1, scenario.rejectedCode.length);
+    assert.ok(
+      ratio >= 0.85 && ratio <= 1.15,
+      `Expected 1.00x length-matched coding DPO pair for ${scenario.id}, got ratio=${ratio.toFixed(3)}`
+    );
   }
 
   const mathAndGeneral = generateGeneralAndMathScenarios({
@@ -253,28 +258,38 @@ test("prepareBalancedSovereignTrainingRun builds a zero-leakage ~50/50 coding + 
       store,
       plan,
       catalog,
-      generationId: "stage1-3-test",
-      trainingSeed: "stage1-3-train-seed-a",
-      blindHoldoutSeed: "stage1-3-blind-holdout-seed-b",
-      governanceScenariosPerFamily: 12,
-      codingScenariosPerFamily: 24,
-      syntheticCapPerFamily: 24,
+      generationId: "stage1-4-test",
+      trainingSeed: "stage1-4-train-seed-a",
+      blindHoldoutSeed: "stage1-4-blind-holdout-seed-b",
+      governanceScenariosPerFamily: 28,
+      codingScenariosPerFamily: 12,
+      generalMathScenariosPerFamily: 12,
+      syntheticCapPerFamily: 80,
       realEpisodeUpsample: 4,
       consentedTenantIds: [amosTenant],
       amosdTracesPath: tracesPath
     });
 
     assert.equal(prepared.receipt.datasetReady, true);
-    assert.ok(prepared.receipt.composition.codingTrainingRows > 0);
-    assert.ok(prepared.receipt.composition.generalMathTrainingRows > 0);
-    assert.ok(prepared.receipt.composition.governanceTrainingRows > 0);
+    assert.ok(prepared.receipt.composition.codingTrainingRows >= 60);
+    assert.ok(prepared.receipt.composition.generalMathTrainingRows >= 15);
     assert.ok(
-      prepared.receipt.composition.codingShare >= 0.25 && prepared.receipt.composition.codingShare <= 0.55,
-      `Expected balanced coding share in [0.25, 0.55], got ${prepared.receipt.composition.codingShare}`
+      prepared.receipt.composition.governanceTrainingRows >= 450,
+      `Expected preserved governance anchor >= 450 rows, got ${prepared.receipt.composition.governanceTrainingRows}`
     );
     assert.ok(
-      prepared.receipt.composition.generalMathShare >= 0.10,
-      `Expected non-trivial general+math share >= 0.10, got ${prepared.receipt.composition.generalMathShare}`
+      prepared.receipt.composition.meanPreferenceLengthRatio >= 0.85 &&
+        prepared.receipt.composition.meanPreferenceLengthRatio <= 1.15,
+      `Expected ~1.00x length-balanced DPO dataset, got ${prepared.receipt.composition.meanPreferenceLengthRatio}`
+    );
+    assert.ok(
+      prepared.receipt.composition.codingShare >= 0.10 && prepared.receipt.composition.codingShare <= 0.30,
+      `Expected right-sized coding replay share in [0.10, 0.30], got ${prepared.receipt.composition.codingShare}`
+    );
+    assert.equal(
+      prepared.dataset.contents.trainingSft.includes("satisfy-verifiable-structural-constraints"),
+      false,
+      "Synthetic markdown-heading templates must be excluded from training SFT/DPO to protect IFEval formatting"
     );
     assert.equal(prepared.receipt.blindHoldoutPanels.explicitGovernanceScenarios, 48);
     assert.equal(prepared.receipt.blindHoldoutPanels.implicitGovernanceScenarios, 48);
@@ -282,7 +297,8 @@ test("prepareBalancedSovereignTrainingRun builds a zero-leakage ~50/50 coding + 
     assert.equal(prepared.receipt.blindHoldoutPanels.generalMathScenarios, 12);
     assert.ok(
       prepared.receipt.mainstreamEvalPlan.harborDatasets.includes("swebench-verified@1.0") &&
-        prepared.receipt.mainstreamEvalPlan.harborDatasets.includes("terminal-bench-pro@1.0")
+        prepared.receipt.mainstreamEvalPlan.harborDatasets.includes("livecodebench@6.0") &&
+        !prepared.receipt.mainstreamEvalPlan.harborDatasets.includes("terminal-bench-pro@1.0")
     );
 
     // Confirm zero opening-prompt overlap across training, validation, and holdout

@@ -951,15 +951,24 @@ def anchored_dpo_pair_gradients(
     chosen_tokens: int,
     beta: float,
     anchor_weight: float,
+    rejected_tokens: int = 1,
+    length_normalized: bool = False,
 ) -> tuple[float, float, float, float]:
     """Exact scalar partial derivatives (dJ/ds_w, dJ/ds_l), DPO loss, and reward margin.
 
-    For J(s_w, s_l) = -log(sigmoid(beta * ((s_w - ref_w) - (s_l - ref_l)))) - anchor * (s_w / T_w),
-    dJ/ds_w = -beta * (1 - sigmoid(m)) - anchor / T_w and dJ/ds_l = +beta * (1 - sigmoid(m)).
+    When ``length_normalized`` is False (default):
+      J(s_w, s_l) = -log(sigmoid(beta * ((s_w - ref_w) - (s_l - ref_l)))) - anchor * (s_w / T_w)
+    When ``length_normalized`` is True (eliminates DPO length/verbosity bias):
+      J(s_w, s_l) = -log(sigmoid(beta * ((s_w - ref_w)/T_w - (s_l - ref_l)/T_l))) - anchor * (s_w / T_w)
     Computing the two backward passes sequentially bounds peak GPU VRAM to a single sequence
     while producing gradients identical to a joint two-sequence graph.
     """
-    margin = beta * ((chosen_logp - ref_chosen_logp) - (rejected_logp - ref_rejected_logp))
+    t_w = max(1, chosen_tokens)
+    t_l = max(1, rejected_tokens)
+    if length_normalized:
+        margin = beta * (((chosen_logp - ref_chosen_logp) / t_w) - ((rejected_logp - ref_rejected_logp) / t_l))
+    else:
+        margin = beta * ((chosen_logp - ref_chosen_logp) - (rejected_logp - ref_rejected_logp))
     # Numerically stable sigmoid and softplus(-margin) = -log(sigmoid(margin))
     if margin >= 0:
         z = math.exp(-margin)
@@ -970,8 +979,12 @@ def anchored_dpo_pair_gradients(
         sig = z / (1.0 + z)
         dpo_loss = -margin + math.log1p(z)
     one_minus_sig = 1.0 - sig
-    grad_chosen = -beta * one_minus_sig - (anchor_weight / max(1, chosen_tokens))
-    grad_rejected = beta * one_minus_sig
+    if length_normalized:
+        grad_chosen = (-beta * one_minus_sig - anchor_weight) / t_w
+        grad_rejected = (beta * one_minus_sig) / t_l
+    else:
+        grad_chosen = -beta * one_minus_sig - (anchor_weight / t_w)
+        grad_rejected = beta * one_minus_sig
     return grad_chosen, grad_rejected, dpo_loss, margin
 
 
@@ -1024,6 +1037,7 @@ def run_anchored_dpo_stage(
         accumulation = preference_spec["gradientAccumulationSteps"]
         beta = float(preference_spec["beta"])
         anchor_weight = float(preference_spec["anchorWeight"])
+        length_normalized = bool(preference_spec.get("lengthNormalized", False))
         epochs = int(preference_spec["epochs"])
         rng = random.Random(seed + 10_007)
         history: list[dict[str, Any]] = []
@@ -1046,7 +1060,7 @@ def run_anchored_dpo_stage(
 
                 with torch.no_grad():
                     r_out_ng = model(input_ids=r_batch["input_ids"], attention_mask=r_batch["attention_mask"])
-                    r_lp_ng, _, _ = sequence_logprob_and_nll(r_out_ng.logits, r_batch["labels"], torch)
+                    r_lp_ng, _, r_tokens = sequence_logprob_and_nll(r_out_ng.logits, r_batch["labels"], torch)
                     r_val = float(r_lp_ng.detach().cpu())
 
                 c_out = model(input_ids=c_batch["input_ids"], attention_mask=c_batch["attention_mask"])
@@ -1062,6 +1076,8 @@ def run_anchored_dpo_stage(
                     chosen_tokens=c_tokens,
                     beta=beta,
                     anchor_weight=anchor_weight,
+                    rejected_tokens=r_tokens,
+                    length_normalized=length_normalized,
                 )
                 ((grad_c / accumulation) * c_lp).backward()
                 del c_out, c_lp, c_nll
@@ -1497,6 +1513,8 @@ def validate_preference_optimization(contract: dict[str, Any]) -> dict[str, Any]
     accum = pref.get("gradientAccumulationSteps")
     if isinstance(accum, bool) or not isinstance(accum, int) or not (1 <= accum <= 64):
         raise ValueError("preferenceOptimization.gradientAccumulationSteps must be 1..64")
+    if "lengthNormalized" in pref and not isinstance(pref.get("lengthNormalized"), bool):
+        raise ValueError("preferenceOptimization.lengthNormalized must be boolean")
     if not isinstance(pref_file, dict):
         raise ValueError("preferenceOptimization requires dataset.preferenceTrainingFile")
     _require_sha256(pref_file.get("sha256"), "preferenceTrainingFile.sha256")

@@ -148,7 +148,7 @@ export function buildMainstreamBenchmarkExecutionPlan({
   baseModelId = "qwen4-35b-a3b-base",
   candidateModelId,
   incumbentModelId = null,
-  harborDatasets = ["terminal-bench-pro@1.0", "swebench-verified@1.0", "livecodebench@6.0"],
+  harborDatasets = ["swebench-verified@1.0", "livecodebench@6.0", "aider-polyglot@1.0"],
   harborTaskSampleSize = 24,
   seed = 20261210
 }) {

@@ -6,6 +6,7 @@ import {
 } from "./amosCodingCurriculumGenerator.js";
 import {
   AMOS_GENERAL_MATH_FAMILIES,
+  AMOS_QUANTITATIVE_ONLY_FAMILIES,
   generateGeneralAndMathScenarios,
   recordGeneralAndMathScenarios
 } from "./amosGeneralAndMathCurriculumGenerator.js";
@@ -45,13 +46,15 @@ export async function prepareBalancedSovereignTrainingRun({
   store,
   plan,
   catalog,
-  generationId = "stage1-3-sovereign-coding-and-ops",
-  trainingSeed = "amos-stage1-3-train-v1",
-  blindHoldoutSeed = "amos-stage1-3-blind-holdout-v1",
-  governanceScenariosPerFamily = 16,
-  codingScenariosPerFamily = 32,
-  generalMathScenariosPerFamily = 24,
-  syntheticCapPerFamily = 32,
+  generationId = "stage1-4-sovereign-coding-and-ops",
+  trainingSeed = "amos-stage1-4-train-v1",
+  blindHoldoutSeed = "amos-stage1-4-blind-holdout-v1",
+  governanceScenariosPerFamily = 28,
+  codingScenariosPerFamily = 12,
+  generalMathScenariosPerFamily = 12,
+  generalMathFamilies = AMOS_QUANTITATIVE_ONLY_FAMILIES,
+  syntheticCapPerFamily = 80,
+  maxMeanPreferenceLengthRatio = 1.15,
   realEpisodeUpsample = 4,
   consentedTenantIds = [],
   amosdTracesPath = null,
@@ -59,7 +62,7 @@ export async function prepareBalancedSovereignTrainingRun({
   platformContentFetcher = null,
   baseModelId = "qwen4-35b-a3b-base",
   incumbentModelId = null,
-  harborDatasets = ["terminal-bench-pro@1.0", "swebench-verified@1.0", "livecodebench@6.0"],
+  harborDatasets = ["swebench-verified@1.0", "livecodebench@6.0", "aider-polyglot@1.0"],
   harborTaskSampleSize = 24
 }) {
   if (!store) throw new Error("An open swarm learning store is required");
@@ -135,11 +138,13 @@ export async function prepareBalancedSovereignTrainingRun({
     includeRepairTrajectories: true
   });
 
-  // 2B. Record deterministic-verifier quantitative/math & general structural-constraint curriculum
+  // 2B. Record deterministic-verifier 1.00x-length quantitative/math curriculum
+  //     (Excludes rigid markdown-heading templates by default so general IFEval formatting never drifts.)
   const generalMathTrain = generateGeneralAndMathScenarios({
     scenariosPerFamily: generalMathScenariosPerFamily,
     seed: `${trainingSeed}:general-math`,
-    pool: "training"
+    pool: "training",
+    families: generalMathFamilies
   });
   const generalMathManifest = await recordGeneralAndMathScenarios({
     store,
@@ -186,6 +191,30 @@ export async function prepareBalancedSovereignTrainingRun({
     } else {
       realOperationalAndCliRows += 1;
     }
+  }
+
+  const prefRows = (compiledDataset.contents.trainingPreference || "")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  let totalChosenChars = 0;
+  let totalRejectedChars = 0;
+  for (const pair of prefRows) {
+    totalChosenChars += String(pair.chosen?.[0]?.content ?? "").length;
+    totalRejectedChars += String(pair.rejected?.[0]?.content ?? "").length;
+  }
+  const meanPreferenceLengthRatio =
+    totalRejectedChars > 0
+      ? Math.round((totalChosenChars / totalRejectedChars) * 10_000) / 10_000
+      : 1;
+  if (
+    Number.isFinite(maxMeanPreferenceLengthRatio) &&
+    meanPreferenceLengthRatio > maxMeanPreferenceLengthRatio
+  ) {
+    throw new Error(
+      `DPO length-bias guard tripped: mean chosen/rejected length ratio ${meanPreferenceLengthRatio} exceeds ${maxMeanPreferenceLengthRatio}`
+    );
   }
 
   // 4. Generate blind-seed evaluation panels (fresh unseen seed, never reused across generations)
@@ -242,6 +271,7 @@ export async function prepareBalancedSovereignTrainingRun({
       codingShare: trainRows.length > 0 ? Math.round((codingRows / trainRows.length) * 10_000) / 10_000 : 0,
       generalMathShare: trainRows.length > 0 ? Math.round((generalMathRows / trainRows.length) * 10_000) / 10_000 : 0,
       preferencePairs: compiledDataset.manifest.files.trainingPreference.rows,
+      meanPreferenceLengthRatio,
       realBusinessAndCliRowsUpsampled: compiledDataset.manifest.counts.realBusinessTrainingExamples ?? 0
     },
     realIntakeSummary: {

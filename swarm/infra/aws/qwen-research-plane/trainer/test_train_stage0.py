@@ -1361,6 +1361,31 @@ class Qwen4MoeTrainerTests(unittest.TestCase):
         self.assertGreater(margin, 0.0)
         self.assertGreater(dpo_loss, 0.0)
 
+        # Length-normalized DPO finite-difference check (eliminates DPO length bias when T_w != T_l)
+        def norm_objective(sw_v, sl_v, ref_w=-20.0, ref_l=-10.0, tw=40, tl=15, beta=0.1, anchor=0.25):
+            m = beta * (((sw_v - ref_w) / tw) - ((sl_v - ref_l) / tl))
+            dpo = math.log1p(math.exp(-m)) if m >= 0 else -m + math.log1p(math.exp(m))
+            return dpo - anchor * (sw_v / tw)
+
+        sw_n, sl_n = -18.4, -10.8
+        gc_n, gr_n, dpo_n, margin_n = TRAINER.anchored_dpo_pair_gradients(
+            chosen_logp=sw_n,
+            rejected_logp=sl_n,
+            ref_chosen_logp=-20.0,
+            ref_rejected_logp=-10.0,
+            chosen_tokens=40,
+            rejected_tokens=15,
+            beta=0.1,
+            anchor_weight=0.25,
+            length_normalized=True,
+        )
+        fd_cn = (norm_objective(sw_n + eps, sl_n) - norm_objective(sw_n - eps, sl_n)) / (2 * eps)
+        fd_rn = (norm_objective(sw_n, sl_n + eps) - norm_objective(sw_n, sl_n - eps)) / (2 * eps)
+        self.assertAlmostEqual(gc_n, fd_cn, places=6)
+        self.assertAlmostEqual(gr_n, fd_rn, places=6)
+        self.assertGreater(margin_n, 0.0)
+        self.assertGreater(dpo_n, 0.0)
+
     def test_digest_value_matches_ecmascript_small_learning_rate_floats(self):
         # JS JSON.stringify({lr: 2e-5, micro: 1e-6, tiny: 1e-7}) == '{"lr":0.00002,"micro":0.000001,"tiny":1e-7}'
         import hashlib
