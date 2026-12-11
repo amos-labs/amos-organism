@@ -18,7 +18,14 @@ import { openSwarmLearningStore } from "../src/swarmLearningStore.js";
 
 const swarmRoot = fileURLToPath(new URL("..", import.meta.url));
 const args = process.argv.slice(2);
-const modelIds = requiredOption("--model-ids").split(",").map((value) => value.trim()).filter(Boolean);
+const modelIds = (
+  option("--model-ids") ||
+  process.env.AMOS_QWEN_SERVED_MODEL ||
+  "qwen4-35b-a3b-q6-128k"
+)
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean);
 const pool = option("--pool") || "holdout";
 const scenariosPerFamily = integerOption("--per-family", 8, 1, 1_000);
 const seed = option("--seed") || `amos-curriculum-grading-${new Date().toISOString().slice(0, 10)}`;
@@ -43,8 +50,9 @@ const warmupMode = option("--warmup") || "inference";
 if (!["inference", "none"].includes(warmupMode)) throw new Error("--warmup must be inference or none");
 const warmupMaxTokens = integerOption("--warmup-max-tokens", 16, 1, 256);
 
-const apiKey = process.env.AMOS_LOCAL_BENCHMARK_API_KEY;
-const baseUrl = process.env.AMOS_QWEN_RESEARCH_URL;
+const apiKey = process.env.AMOS_LOCAL_BENCHMARK_API_KEY || process.env.AMOS_LOCAL_AI_API_KEY;
+const baseUrl = option("--base-url") || process.env.AMOS_QWEN_RESEARCH_URL;
+const reasoningEffort = option("--reasoning-effort") || "medium";
 if (!apiKey || !baseUrl) throw new Error("Grading needs AMOS_QWEN_RESEARCH_URL and AMOS_LOCAL_BENCHMARK_API_KEY");
 const catalog = validateToolCatalog(JSON.parse(await readFile(catalogPath, "utf8")));
 const scenarios = scenariosForGrading({ catalog, pool, scenariosPerFamily, seed, rulebook });
@@ -60,7 +68,7 @@ const makeWorker = (modelId) => new OpenAiResearchWorker({
   baseUrl,
   apiKey,
   dialect: "qwen",
-  reasoningEffort: "medium",
+  reasoningEffort,
   temperature: 0.2,
   seed: 7,
   allowRemote: true

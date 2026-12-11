@@ -10,9 +10,11 @@
  *
  * Nothing here vests fitness, admits genes, or promotes adapters.
  */
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { appendFile, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { digestResearchValue } from "../src/experimentProtocol.js";
 import { validateAmosOwnedMissionVerifierManifest } from "../src/amosOwnedMissionArena.js";
 import { OpenAiResearchWorker } from "../src/openAiResearchWorker.js";
@@ -21,6 +23,7 @@ import {
   DEFAULT_SLEEP_POLICY,
   decideSleepState,
   normalizeSleepPolicy,
+  parseLlamaSlots,
   parseVllmMetrics,
   runSleepCycle,
   summarizeSleepLedger
@@ -29,13 +32,18 @@ import {
   SleepCandidateRegistry,
   candidatesFromSourceQueue,
   createArtifactReplayExecutor,
+  createCodingAndMathGradingExecutor,
   createCurriculumGradingExecutor,
+  createNoveltyGatedConsolidationExecutor,
   createQwenPhaseProbeExecutor,
+  createRealEpisodeIntakeExecutor,
   createSleepQueue,
   lastStandingOrderRuns,
   sleepWorkFromCandidates,
   sleepWorkFromStandingOrders
 } from "../src/sleepCycleExecutors.js";
+
+const execFileAsync = promisify(execFile);
 
 const swarmRoot = fileURLToPath(new URL("..", import.meta.url));
 const args = process.argv.slice(2);
@@ -49,14 +57,32 @@ const outputQueuePath = resolve(option("--output-queue") || anchorPath.replace(/
 const ledgerPath = resolve(option("--ledger") || resolve(dirname(outputQueuePath), "sleep-ledger.jsonl"));
 const storePath = resolve(option("--store") || ".amos-agent/research/swarm-learning");
 const metricsUrl = option("--metrics-url");
+const slotsUrl = option("--slots-url");
+const amosdDir = option("--amosd-state-dir");
 const assumeIdle = flag("--assume-idle");
 const daemon = flag("--daemon");
 const enablePhaseProbes = flag("--enable-phase-probes");
 const enableGrading = flag("--enable-grading");
 const standingOrdersPath = option("--standing-orders") ? resolve(option("--standing-orders")) : null;
-const gradingModelIds = (option("--grading-model-ids") || process.env.AMOS_QWEN_SERVED_MODEL || "qwen3.5-27b-amos").split(",").map((value) => value.trim()).filter(Boolean);
+const gradingModelIds = (option("--grading-model-ids") || process.env.AMOS_QWEN_SERVED_MODEL || "qwen4-35b-a3b-q6-128k").split(",").map((value) => value.trim()).filter(Boolean);
 const catalogPath = resolve(option("--catalog") || resolve(swarmRoot, "benchmarks/amos-tool-catalog-v1.json"));
 const reportsDir = resolve(option("--reports-dir") || resolve(dirname(ledgerPath), "sleep-reports"));
+const watermarkPath = resolve(option("--watermark") || resolve(dirname(ledgerPath), "consolidation-watermark.json"));
+const amosdTracesPath = option("--amosd-traces")
+  ? resolve(option("--amosd-traces"))
+  : amosdDir
+  ? resolve(amosdDir, "organism_traces.jsonl")
+  : null;
+const consentedTenants = (
+  option("--consented-tenants") ||
+  process.env.AMOS_CONSENTED_TENANT_IDS ||
+  "426b4297-73f3-45df-936a-dee3c263fa1b,67955888-1fb8-4b28-baa8-9d02eb36a0b2"
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const noveltyThreshold = integerOption("--novelty-threshold", 150, 1, 100_000);
+const consolidationCmd = option("--consolidation-cmd");
 const harvest = !flag("--no-harvest");
 const episodeLimit = integerOption("--episode-limit", 8, 1, 1_000);
 const policy = normalizeSleepPolicy({
@@ -66,8 +92,8 @@ const policy = normalizeSleepPolicy({
   maxTasksPerCycle: integerOption("--max-tasks", DEFAULT_SLEEP_POLICY.maxTasksPerCycle, 1, 10_000),
   wakeRequestThreshold: integerOption("--wake-threshold", DEFAULT_SLEEP_POLICY.wakeRequestThreshold, 1, 10_000)
 });
-if (!metricsUrl && !assumeIdle) {
-  throw new Error("Provide --metrics-url <vLLM /metrics URL> or --assume-idle for offline runs");
+if (!metricsUrl && !slotsUrl && !amosdDir && !assumeIdle) {
+  throw new Error("Provide --metrics-url, --slots-url, --amosd-state-dir, or --assume-idle");
 }
 
 const controller = new AbortController();
@@ -80,6 +106,30 @@ for (const signalName of ["SIGINT", "SIGTERM"]) {
 
 const observeLoad = assumeIdle
   ? async () => ({ observedAt: new Date(), runningRequests: 0, waitingRequests: 0 })
+  : slotsUrl || amosdDir
+  ? async () => {
+      let run = 0;
+      let runningRequests = 0;
+      if (amosdDir) {
+        const st = await readJsonOr(resolve(amosdDir, "amosd_status.json"), {});
+        const jobs = Number(st.running_jobs || 0) + Number(st.active_dags || 0);
+        runningRequests += await countLockedSlotFiles(resolve(amosdDir, "slots"));
+        run += jobs;
+      }
+      if (slotsUrl) {
+        const k = process.env.AMOS_LOCAL_BENCHMARK_API_KEY || process.env.AMOS_LOCAL_AI_API_KEY;
+        const q = await fetch(slotsUrl, {
+          headers: k ? { authorization: `Bearer ${k}` } : {},
+          signal: AbortSignal.timeout(Math.min(10_000, policy.pollMilliseconds))
+        });
+        if (q.ok) {
+          const slots = parseLlamaSlots(await q.json());
+          runningRequests += slots.runningRequests;
+          run += slots.runningRequests;
+        }
+      }
+      return { observedAt: new Date(), runningRequests: runningRequests || run, waitingRequests: 0 };
+    }
   : async () => {
       const response = await fetch(metricsUrl, {
         headers: process.env.AMOS_VLLM_METRICS_TOKEN
@@ -102,8 +152,8 @@ let phaseProbeInputs = null;
 let gradingWorkers = null;
 let catalog = null;
 if (enablePhaseProbes || enableGrading) {
-  const apiKey = process.env.AMOS_LOCAL_BENCHMARK_API_KEY;
-  const baseUrl = process.env.AMOS_QWEN_RESEARCH_URL;
+  const apiKey = process.env.AMOS_LOCAL_BENCHMARK_API_KEY || process.env.AMOS_LOCAL_AI_API_KEY;
+  const baseUrl = option("--base-url") || process.env.AMOS_QWEN_RESEARCH_URL || "https://amos.tailcd7057.ts.net/v1";
   if (!apiKey || !baseUrl) throw new Error("Model-backed sleep work needs AMOS_QWEN_RESEARCH_URL and AMOS_LOCAL_BENCHMARK_API_KEY");
   if (enableGrading) {
     catalog = JSON.parse(await readFile(catalogPath, "utf8"));
@@ -115,7 +165,7 @@ if (enablePhaseProbes || enableGrading) {
         baseUrl,
         apiKey,
         dialect: "qwen",
-        reasoningEffort: "medium",
+        reasoningEffort: option("--grading-effort") || "low",
         temperature: 0.2,
         seed: 7,
         allowRemote: true
@@ -126,9 +176,9 @@ if (enablePhaseProbes || enableGrading) {
   }
 }
 if (enablePhaseProbes) {
-  const apiKey = process.env.AMOS_LOCAL_BENCHMARK_API_KEY;
-  const baseUrl = process.env.AMOS_QWEN_RESEARCH_URL;
-  const model = process.env.AMOS_QWEN_SERVED_MODEL || "qwen3.5-27b-amos";
+  const apiKey = process.env.AMOS_LOCAL_BENCHMARK_API_KEY || process.env.AMOS_LOCAL_AI_API_KEY;
+  const baseUrl = option("--base-url") || process.env.AMOS_QWEN_RESEARCH_URL || "https://amos.tailcd7057.ts.net/v1";
+  const model = process.env.AMOS_QWEN_SERVED_MODEL || "qwen4-35b-a3b-q6-128k";
   const [missionManifest, verifierInput] = await Promise.all([
     readJson(resolve(option("--missions") || resolve(swarmRoot, "benchmarks/swarm-organism-owned-missions-v1.json"))),
     readJson(resolve(option("--verifiers") || resolve(swarmRoot, "benchmarks/swarm-organism-owned-verifiers-v1.json")))
@@ -139,7 +189,7 @@ if (enablePhaseProbes) {
     baseUrl,
     apiKey,
     dialect: "qwen",
-    reasoningEffort: "medium",
+    reasoningEffort: option("--probe-effort") || "high",
     temperature: 0.2,
     seed: 7,
     allowRemote: true
@@ -166,9 +216,14 @@ do {
   let standingWork = { items: [], deferred: [] };
   if (standingOrdersPath) {
     const ledgerRecords = await readLedger(ledgerPath);
+    const enabledStandingKinds = [
+      "real-episode-intake",
+      "novelty-gated-consolidation",
+      ...(enableGrading ? ["curriculum-grading", "coding-and-math-grading"] : [])
+    ];
     standingWork = sleepWorkFromStandingOrders(JSON.parse(await readFile(standingOrdersPath, "utf8")), {
       lastRunAt: lastStandingOrderRuns(ledgerRecords),
-      kinds: enableGrading ? ["curriculum-grading"] : []
+      kinds: enabledStandingKinds
     });
   }
   const items = [...candidateWork.items, ...standingWork.items];
@@ -183,7 +238,45 @@ do {
   await waitUntilAsleep({ observeLoad, policy, assumeIdle, signal: controller.signal });
   if (controller.signal.aborted) break;
 
-  const executors = {};
+  const shouldYield = assumeIdle
+    ? null
+    : async () => {
+        try {
+          const load = await observeLoad();
+          if (load.runningRequests >= policy.wakeRequestThreshold) {
+            log({ event: "grading-yield", runningRequests: load.runningRequests, threshold: policy.wakeRequestThreshold });
+            return true;
+          }
+        } catch (error) {
+          log({ event: "grading-yield-check-failed", error: String(error?.message ?? error) });
+        }
+        return false;
+      };
+
+  const executors = {
+    "real-episode-intake": createRealEpisodeIntakeExecutor({
+      store,
+      amosdTracesPath,
+      consentedTenantIds: consentedTenants
+    }),
+    "novelty-gated-consolidation": createNoveltyGatedConsolidationExecutor({
+      store,
+      watermarkPath,
+      minNewVerifiedEpisodes: noveltyThreshold,
+      onThresholdReached: consolidationCmd
+        ? async (info) => {
+            log({ event: "novelty-consolidation-triggered", ...info, command: consolidationCmd });
+            const { stdout } = await execFileAsync("/bin/bash", ["-lc", consolidationCmd], {
+              maxBuffer: 16 * 1024 * 1024
+            });
+            return { command: consolidationCmd, stdoutTail: String(stdout || "").slice(-1000) };
+          }
+        : async (info) => {
+            log({ event: "novelty-consolidation-ready", ...info });
+            return { readyForCloudLaunch: true };
+          }
+    })
+  };
   if (episodes.length > 0) executors["organism-artifact-replay"] = createArtifactReplayExecutor({ registry, episodes });
   if (phaseProbeInputs) {
     executors["organism-qwen-phase-probes"] = createQwenPhaseProbeExecutor({ registry, ...phaseProbeInputs, harvestStore: harvest ? store : null });
@@ -194,11 +287,21 @@ do {
       workers: gradingWorkers,
       catalog,
       harvestStore: harvest ? store : null,
+      shouldYield,
       onReport: async (report, item) => {
         const path = resolve(reportsDir, `${item.orderId}-${item.occurrence}-${report.modelId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
-        await writeFile(path, `${JSON.stringify(report, null, 2)}
-`, "utf8");
+        await writeFile(path, `${JSON.stringify(report, null, 2)}\n`, "utf8");
         log({ event: "grading-report", orderId: item.orderId, modelId: report.modelId, passRate: report.passRate, firstAttemptPassRate: report.firstAttemptPassRate, path });
+      }
+    });
+    executors["coding-and-math-grading"] = createCodingAndMathGradingExecutor({
+      workers: gradingWorkers,
+      harvestStore: harvest ? store : null,
+      shouldYield,
+      onReport: async (report, item) => {
+        const path = resolve(reportsDir, `${item.orderId}-${item.occurrence}-${report.modelId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+        await writeFile(path, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+        log({ event: "coding-math-grading-report", orderId: item.orderId, modelId: report.modelId, passRate: report.passRate, firstAttemptPassRate: report.firstAttemptPassRate, recoveredCount: report.recoveredCount, path });
       }
     });
   }
@@ -276,6 +379,34 @@ async function readLedger(path) {
   } catch (error) {
     if (error?.code === "ENOENT") return [];
     throw error;
+  }
+}
+
+async function countLockedSlotFiles(slotsPath) {
+  try {
+    const names = (await readdir(slotsPath)).filter((name) => name.endsWith(".lock"));
+    if (names.length === 0) return 0;
+    const inodes = new Set();
+    for (const name of names) {
+      try {
+        inodes.add(String((await stat(resolve(slotsPath, name))).ino));
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+    }
+    if (inodes.size === 0) return 0;
+    const locks = await readFile("/proc/locks", "utf8");
+    let held = 0;
+    for (const line of locks.split("\n")) {
+      if (!line.includes("FLOCK")) continue;
+      const inode = line.split(/\s+/)[4];
+      if (inodes.has(inode)) held += 1;
+    }
+    return held;
+  } catch (error) {
+    if (error?.code === "ENOENT") return 0;
+    log({ event: "slot-locks-unreadable", error: String(error?.message ?? error) });
+    return 0;
   }
 }
 
