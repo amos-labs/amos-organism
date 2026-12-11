@@ -25,9 +25,9 @@ function option(flag, fallback = null) {
 const hasFlag = (flag) => process.argv.includes(flag);
 
 async function main() {
-  const runId = option("--run-id", "stage1-4-qwen4-sovereign-20261211");
+  const runId = option("--run-id", "stage1-5-qwen4-sovereign-20261211");
   const seed = Number(option("--seed", "20261214"));
-  const rank = Number(option("--rank", "32"));
+  const rank = Number(option("--rank", "16"));
   const contractId = `${runId}-r${rank}-s${seed}`;
   const stateRoot = option(
     "--state-dir",
@@ -140,6 +140,12 @@ async function main() {
   const outputUri = `s3://${bucket}/stage1/${runId}/runs/${contractId}`;
   const contractUri = `s3://${bucket}/stage1/${runId}/training-contracts/${contractId}.json`;
 
+  const sftLearningRate = Number(option("--sft-lr", "0.000035"));
+  const weightDecay = Number(option("--weight-decay", "0.01"));
+  const dpoBeta = Number(option("--dpo-beta", "0.30"));
+  const dpoAnchorWeight = Number(option("--dpo-anchor-weight", "0.50"));
+  const dpoLearningRate = Number(option("--dpo-lr", "0.000005"));
+
   const contract = validateQwenAdapterStageOneContract(
     createQwenAdapterStageOneContract({
       id: contractId,
@@ -153,14 +159,14 @@ async function main() {
       seed,
       rank,
       epochs: 1,
-      learningRate: 0.0001,
-      weightDecay: 0.01,
+      learningRate: sftLearningRate,
+      weightDecay,
       preferenceOptimization: {
         method: "anchored-dpo",
         epochs: 1,
-        beta: 0.1,
-        anchorWeight: 0.25,
-        learningRate: 0.00002,
+        beta: dpoBeta,
+        anchorWeight: dpoAnchorWeight,
+        learningRate: dpoLearningRate,
         microBatchSize: 1,
         gradientAccumulationSteps: 8,
         ...(hasFlag("--length-normalized-dpo") ? { lengthNormalized: true } : {})
