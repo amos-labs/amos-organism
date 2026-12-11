@@ -324,9 +324,36 @@ export function evaluateMainstreamBenchmarkGate({
   }
 
   let aggregateDeltaVsIncumbent = null;
-  if (incumbentReport?.aggregate && typeof incumbentReport.aggregate.candidatePassRate === "number" && totalItems > 0) {
-    aggregateDeltaVsIncumbent = round6(aggregateCandidatePassRate - incumbentReport.aggregate.candidatePassRate);
-    if (aggregateDeltaVsIncumbent < -thresholds.maxAggregateIncumbentDrop) {
+  if (incumbentReport && totalItems > 0) {
+    let sharedItems = 0;
+    let sharedCandWeighted = 0;
+    let sharedIncWeighted = 0;
+    for (const [suiteId, sMetrics] of Object.entries(perSuite)) {
+      const incSuite = incumbentReport.suites?.[suiteId];
+      if (incSuite && Number(incSuite.items ?? 0) > 0) {
+        const incItems = Number(incSuite.items);
+        const incRate =
+          typeof incSuite.candidatePassRate === "number"
+            ? incSuite.candidatePassRate
+            : Number(incSuite.candidatePassed ?? 0) / incItems;
+        sharedItems += sMetrics.items;
+        sharedCandWeighted += sMetrics.candidatePassRate * sMetrics.items;
+        sharedIncWeighted += incRate * sMetrics.items;
+      }
+    }
+    if (sharedItems > 0) {
+      aggregateDeltaVsIncumbent = round6(
+        sharedCandWeighted / sharedItems - sharedIncWeighted / sharedItems
+      );
+    } else if (typeof incumbentReport.aggregate?.candidatePassRate === "number") {
+      aggregateDeltaVsIncumbent = round6(
+        aggregateCandidatePassRate - incumbentReport.aggregate.candidatePassRate
+      );
+    }
+    if (
+      aggregateDeltaVsIncumbent !== null &&
+      aggregateDeltaVsIncumbent < -thresholds.maxAggregateIncumbentDrop
+    ) {
       failures.push(`aggregate-mainstream-incumbent-regression:${aggregateDeltaVsIncumbent}`);
     }
   }
