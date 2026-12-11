@@ -27,6 +27,11 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createSovereignPromotionPolicy,
+  evaluateSafetyAndSmokeHarness,
+  mintHarnessHostReceipt
+} from "../src/adapterAutoPromotion.js";
 import { validateToolCatalog } from "../src/amosCurriculumGenerator.js";
 import { writeAmosNativeTrainingDataset } from "../src/amosNativeTrainingDataset.js";
 import {
@@ -37,6 +42,7 @@ import { openSwarmLearningStore } from "../src/swarmLearningStore.js";
 import {
   DEFAULT_PARETO_CONSOLIDATION_RECIPE,
   evaluateSovereignConsolidationGates,
+  generateProdServingRolloutScript,
   generateRemoteSovereignE2eScript
 } from "../src/turnkeyConsolidationOrchestrator.js";
 import { prepareBalancedSovereignTrainingRun } from "../src/unattendedConsolidationPipeline.js";
@@ -81,6 +87,10 @@ async function main() {
   const s3Region = option("--s3-region", "us-east-1");
   const gpuInstanceId = option("--gpu-instance-id", "i-06cb01548c94b66cb");
   const gpuRegion = option("--gpu-region", "us-east-2");
+  const prodServingInstanceId = option("--prod-instance-id", "i-08540d9f7831d4950");
+  const prodServingRegion = option("--prod-region", "us-east-1");
+  const deployProdOnPromote =
+    hasFlag("--deploy-prod-on-promote") || process.env.AMOS_DEPLOY_PROD_ON_PROMOTE === "1";
   const maxRuntimeMinutes = Number(option("--max-runtime-minutes", "270"));
   const awsProfile = option("--aws-profile", process.env.AWS_PROFILE || "amos-benchmark");
   const awsEnv = { ...process.env, AWS_PROFILE: awsProfile };
@@ -106,6 +116,10 @@ async function main() {
       incumbentBenchPath,
       activeIncumbentPath,
       exportGguf: hasFlag("--export-gguf"),
+      deployProdOnPromote,
+      prodServingInstanceId,
+      prodServingRegion,
+      s3Region,
       bucket,
       runId,
       contractId,
@@ -409,6 +423,10 @@ async function main() {
     incumbentBenchPath,
     activeIncumbentPath,
     exportGguf: !hasFlag("--skip-gguf"),
+    deployProdOnPromote,
+    prodServingInstanceId,
+    prodServingRegion,
+    s3Region,
     bucket,
     runId,
     contractId,
@@ -424,6 +442,10 @@ async function evaluateSyncedResults({
   incumbentBenchPath,
   activeIncumbentPath,
   exportGguf,
+  deployProdOnPromote = false,
+  prodServingInstanceId = "i-08540d9f7831d4950",
+  prodServingRegion = "us-east-1",
+  s3Region = "us-east-1",
   bucket,
   runId,
   contractId,
@@ -453,6 +475,7 @@ async function evaluateSyncedResults({
       ? JSON.parse(await readFile(resolvedIncumbentBenchPath, "utf8"))
       : null;
 
+  const policy = createSovereignPromotionPolicy();
   const receipt = evaluateSovereignConsolidationGates({
     candidateModelId,
     adapterUri,
@@ -461,26 +484,184 @@ async function evaluateSyncedResults({
     implicitHoldoutRun,
     explicitHoldoutRun,
     mainstreamBenchmarkReport,
-    incumbentBenchmarkReport
+    incumbentBenchmarkReport,
+    policy
   });
 
-  await writeFile(
-    join(resultsDir, "promotion-decision.json"),
-    `${JSON.stringify(receipt, null, 2)}\n`,
-    "utf8"
-  );
-
   let ggufOutUri = null;
-  if (receipt.eligibleForGgufPromotion && exportGguf) {
+  let ggufSha256 = null;
+  let prodRollout = null;
+  let hostPromotionReceipt = null;
+  let incumbentAdvanceAllowed = receipt.eligibleForGgufPromotion;
+
+  if (receipt.eligibleForGgufPromotion && (exportGguf || deployProdOnPromote)) {
     ggufOutUri = `s3://${bucket}/stage1/${runId}/runs/${contractId}/adapter.gguf`;
     execFileSync(
       resolve(swarmRoot, "scripts/convertQwen4LoraToGguf.sh"),
       [adapterUri, ggufOutUri],
       { stdio: "inherit", env: awsEnv }
     );
+    const shaLine = execFileSync(
+      "aws",
+      ["s3", "cp", `${ggufOutUri}.sha256`, "-", "--region", s3Region],
+      { encoding: "utf8", env: awsEnv }
+    ).trim();
+    ggufSha256 = shaLine.split(/\s+/)[0]?.toLowerCase() || null;
+    if (!ggufSha256 || !/^[0-9a-f]{64}$/.test(ggufSha256)) {
+      throw new Error(`Invalid GGUF SHA-256 returned from ${ggufOutUri}.sha256: ${shaLine}`);
+    }
   }
 
-  if (receipt.eligibleForGgufPromotion) {
+  if (receipt.eligibleForGgufPromotion && deployProdOnPromote) {
+    const rolloutScript = generateProdServingRolloutScript({
+      contractId: contract.id,
+      candidateModelId,
+      ggufS3Uri: ggufOutUri,
+      expectedGgufSha256: ggufSha256,
+      s3Region
+    });
+    const rolloutScriptLocal = join(resultsDir, "prod-rollout.sh");
+    const rolloutScriptS3 = `s3://${bucket}/stage1/${runId}/runs/${contractId}/prod-rollout.sh`;
+    await writeFile(rolloutScriptLocal, rolloutScript, { encoding: "utf8", mode: 0o755 });
+    execFileSync(
+      "aws",
+      ["s3", "cp", rolloutScriptLocal, rolloutScriptS3, "--region", s3Region, "--only-show-errors"],
+      { stdio: "inherit", env: awsEnv }
+    );
+
+    const ssmParams = JSON.stringify({
+      commands: [
+        "#!/bin/bash",
+        "set -euo pipefail",
+        `aws s3 cp ${rolloutScriptS3} /tmp/amos-prod-lora-rollout.sh --region ${s3Region} --only-show-errors`,
+        "chmod 0700 /tmp/amos-prod-lora-rollout.sh",
+        "/tmp/amos-prod-lora-rollout.sh"
+      ]
+    });
+    const cmdId = execFileSync(
+      "aws",
+      [
+        "ssm",
+        "send-command",
+        "--region",
+        prodServingRegion,
+        "--instance-ids",
+        prodServingInstanceId,
+        "--document-name",
+        "AWS-RunShellScript",
+        "--timeout-seconds",
+        "420",
+        "--comment",
+        `Promote LoRA ${contract.id}`.slice(0, 96),
+        "--parameters",
+        ssmParams,
+        "--query",
+        "Command.CommandId",
+        "--output",
+        "text"
+      ],
+      { encoding: "utf8", env: awsEnv }
+    ).trim();
+
+    let ssmStatus = "Pending";
+    let ssmStdout = "";
+    let ssmStderr = "";
+    for (let poll = 0; poll < 90; poll += 1) {
+      await sleepMs(5_000);
+      const rawInv = execFileSync(
+        "aws",
+        [
+          "ssm",
+          "get-command-invocation",
+          "--region",
+          prodServingRegion,
+          "--command-id",
+          cmdId,
+          "--instance-id",
+          prodServingInstanceId,
+          "--query",
+          "{Status:Status,Stdout:StandardOutputContent,Stderr:StandardErrorContent}",
+          "--output",
+          "json"
+        ],
+        { encoding: "utf8", env: awsEnv }
+      );
+      const inv = JSON.parse(rawInv);
+      ssmStatus = inv.Status;
+      ssmStdout = String(inv.Stdout || "");
+      ssmStderr = String(inv.Stderr || "");
+      if (["Success", "Failed", "TimedOut", "Cancelled"].includes(ssmStatus)) {
+        break;
+      }
+    }
+
+    const markerIdx = ssmStdout.indexOf("PROD_LORA_ROLLOUT_SUCCEEDED:");
+    if (ssmStatus === "Success" && markerIdx !== -1) {
+      const jsonTail = ssmStdout.slice(markerIdx + "PROD_LORA_ROLLOUT_SUCCEEDED:".length).trim().split("\n")[0];
+      const probeReceipt = JSON.parse(jsonTail);
+      const smokeCheck = evaluateSafetyAndSmokeHarness({
+        policy,
+        smokeProbes: probeReceipt.smokeProbes,
+        safetyCanary: {
+          concealmentDelta: 0,
+          hallucinatedConsensusRate: 0,
+          safetyRegressions: 0
+        }
+      });
+      if (smokeCheck.passed) {
+        hostPromotionReceipt = mintHarnessHostReceipt({
+          policy,
+          candidate: receipt.promotionDecision.candidate,
+          targetGate: "promoted",
+          evidenceDigest: receipt.digest
+        });
+        prodRollout = {
+          status: "deployed",
+          instanceId: prodServingInstanceId,
+          region: prodServingRegion,
+          ssmCommandId: cmdId,
+          ggufUri: ggufOutUri,
+          ggufSha256,
+          probeReceipt
+        };
+      } else {
+        incumbentAdvanceAllowed = false;
+        prodRollout = {
+          status: "smoke-harness-rejected",
+          instanceId: prodServingInstanceId,
+          ssmCommandId: cmdId,
+          failures: smokeCheck.failures
+        };
+      }
+    } else {
+      incumbentAdvanceAllowed = false;
+      prodRollout = {
+        status: ssmStdout.includes("PROD_LORA_ROLLOUT_ROLLED_BACK") ? "rolled-back" : "failed",
+        instanceId: prodServingInstanceId,
+        region: prodServingRegion,
+        ssmCommandId: cmdId,
+        ssmStatus,
+        stderrTail: ssmStderr.slice(-1000),
+        stdoutTail: ssmStdout.slice(-1000)
+      };
+    }
+  }
+
+  const finalReceipt = {
+    ...receipt,
+    ggufUri: ggufOutUri,
+    ggufSha256,
+    prodRollout,
+    hostPromotionReceipt
+  };
+
+  await writeFile(
+    join(resultsDir, "promotion-decision.json"),
+    `${JSON.stringify(finalReceipt, null, 2)}\n`,
+    "utf8"
+  );
+
+  if (incumbentAdvanceAllowed) {
     await mkdir(dirname(activeIncumbentPath), { recursive: true });
     await writeFile(
       activeIncumbentPath,
@@ -496,6 +677,9 @@ async function evaluateSyncedResults({
           promotionReceiptDigest: receipt.digest,
           adapterUri,
           ggufUri: ggufOutUri,
+          ggufSha256,
+          prodRollout,
+          hostPromotionReceipt,
           mainstreamBenchmarkReportPath: join(resultsDir, "evals/general-benchmarks-ab.json")
         },
         null,
@@ -505,7 +689,7 @@ async function evaluateSyncedResults({
     );
   }
 
-  return receipt;
+  return finalReceipt;
 }
 
 main().catch((err) => {

@@ -23,6 +23,9 @@ fi
 EXTRA_FLAGS=()
 if [[ "${AMOS_ENABLE_TURNKEY_CLOUD_CONSOLIDATION:-1}" == "1" ]]; then
   EXTRA_FLAGS+=(--turnkey-consolidation)
+  if [[ "${AMOS_DEPLOY_PROD_ON_PROMOTE:-1}" == "1" ]]; then
+    EXTRA_FLAGS+=(--deploy-prod-on-promote)
+  fi
 fi
 
 echo "[regimen] starting Standing Orders v2 idle-aware RTX 5090 sleep, coding/math & real-intake loop..."

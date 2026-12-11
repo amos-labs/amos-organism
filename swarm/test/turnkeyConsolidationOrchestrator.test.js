@@ -4,8 +4,10 @@ import { digestResearchValue } from "../src/experimentProtocol.js";
 import {
   DEFAULT_PARETO_CONSOLIDATION_RECIPE,
   evaluateSovereignConsolidationGates,
+  generateProdServingRolloutScript,
   generateRemoteSovereignE2eScript,
-  TURNKEY_CONSOLIDATION_RECEIPT_SCHEMA
+  TURNKEY_CONSOLIDATION_RECEIPT_SCHEMA,
+  updateModelsIniWithLora
 } from "../src/turnkeyConsolidationOrchestrator.js";
 
 function makeSyntheticMainstreamReport({
@@ -306,4 +308,62 @@ test("evaluateSovereignConsolidationGates computes aggregateDeltaVsIncumbent ove
   // Shared 100 items: candidate (23+22+17+20)/100 = 0.82 vs incumbent (19+22+16+21)/100 = 0.78 => +0.04
   assert.equal(verdict.mainstreamBenchmarkVerdict.metrics.aggregateDeltaVsIncumbent, 0.04);
   assert.equal(verdict.eligibleForGgufPromotion, true);
+});
+
+test("updateModelsIniWithLora deterministically attaches, updates, and strips lora inside target preset section", () => {
+  const baseIni = `version = 1
+[qwen4-35b-a3b-q6-128k]
+alias = amos-qwen38-27b-fp8
+load-on-startup = true
+model = /run/amos-qwen4-assets/139730111990ae9f6dee8c4660d15a3b7a127c95/Qwen4-35B-A3B-Q6_K.gguf
+mmproj = /run/amos-qwen4-assets/139730111990ae9f6dee8c4660d15a3b7a127c95/mmproj-Qwen4-35B-A3B-BF16.gguf
+chat-template-file = /etc/amos-qwen4/chat.jinja
+`;
+
+  const withFirst = updateModelsIniWithLora(baseIni, {
+    loraContainerPath: "/run/amos-qwen4-assets/adapters/run-1/adapter.gguf"
+  });
+  assert.match(withFirst, /^lora = \/run\/amos-qwen4-assets\/adapters\/run-1\/adapter\.gguf$/m);
+  assert.match(withFirst, /alias = amos-qwen38-27b-fp8/);
+
+  const withSecond = updateModelsIniWithLora(withFirst, {
+    loraContainerPath: "/run/amos-qwen4-assets/adapters/run-2/adapter.gguf"
+  });
+  assert.equal((withSecond.match(/^lora = /gm) || []).length, 1);
+  assert.match(withSecond, /^lora = \/run\/amos-qwen4-assets\/adapters\/run-2\/adapter\.gguf$/m);
+
+  const stripped = updateModelsIniWithLora(withSecond, { loraContainerPath: null });
+  assert.doesNotMatch(stripped, /^lora = /m);
+  assert.equal(stripped, baseIni);
+});
+
+test("generateProdServingRolloutScript enforces SHA-256 precheck, 3 live smoke probes, and atomic models.ini rollback trap", () => {
+  const sha = "7d8396936e0c6f2402bca5d28e68597894932790da0224c76cf551eb2c70f575";
+  const script = generateProdServingRolloutScript({
+    contractId: "auto-qwen4-sovereign-20261212-r16-s20261214",
+    candidateModelId: "qwen4-35b-a3b-auto-r16",
+    ggufS3Uri: "s3://amos-qwen-research-plane-637423327454-us-east-1/stage1/auto/adapter.gguf",
+    expectedGgufSha256: sha
+  });
+
+  assert.match(script, /trap on_exit EXIT/);
+  assert.match(script, /PROD_LORA_ROLLOUT_ROLLED_BACK/);
+  assert.match(script, /PROD_LORA_ROLLOUT_SUCCEEDED:/);
+  assert.match(script, /EXPECTED_SHA256="7d8396936e0c6f2402bca5d28e68597894932790da0224c76cf551eb2c70f575"/);
+  assert.match(script, /"arithmetic": \{"passed": True\}/);
+  assert.match(script, /"typed-tool-call": \{"passed": True\}/);
+  assert.match(script, /"consumed-tool-result": \{"passed": True\}/);
+  assert.match(script, /\/opt\/amos\/qwen4-qualification\/adapters\/auto-qwen4-sovereign-20261212-r16-s20261214\/adapter\.gguf/);
+  assert.match(script, /\/run\/amos-qwen4-assets\/adapters\/auto-qwen4-sovereign-20261212-r16-s20261214\/adapter\.gguf/);
+
+  assert.throws(
+    () =>
+      generateProdServingRolloutScript({
+        contractId: "c1",
+        candidateModelId: "m1",
+        ggufS3Uri: "s3://bucket/adapter.gguf",
+        expectedGgufSha256: "not-a-sha256"
+      }),
+    /lowercase 64-hex SHA-256/
+  );
 });
