@@ -1,0 +1,94 @@
+{
+  "schema": "amos.swarm-sleep-standing-orders",
+  "version": 1,
+  "orders": [
+    {
+      "id": "rtx5090-real-cli-and-platform-intake",
+      "kind": "real-episode-intake",
+      "minimumIntervalHours": 0.25,
+      "payload": {
+        "consentedTenantIds": [
+          "426b4297-73f3-45df-936a-dee3c263fa1b",
+          "67955888-1fb8-4b28-baa8-9d02eb36a0b2"
+        ]
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-training-harvest",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 0.15,
+      "payload": {
+        "pool": "training",
+        "rulebook": "explicit",
+        "scenariosPerFamily": 1,
+        "harvest": true
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-training-harvest-implicit",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 0.15,
+      "payload": {
+        "pool": "training",
+        "rulebook": "implicit",
+        "scenariosPerFamily": 1,
+        "harvest": true
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-on-policy-coding-and-math-harvest",
+      "kind": "coding-and-math-grading",
+      "minimumIntervalHours": 0.2,
+      "payload": {
+        "pool": "training",
+        "codingScenariosPerFamily": 1,
+        "mathScenariosPerFamily": 1,
+        "repairAttempts": 1,
+        "onlyRecoveredPairs": true,
+        "harvest": true
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-holdout-eval",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 4,
+      "payload": {
+        "pool": "holdout",
+        "rulebook": "explicit",
+        "scenariosPerFamily": 2,
+        "harvest": false
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-holdout-eval-implicit",
+      "kind": "curriculum-grading",
+      "minimumIntervalHours": 4,
+      "payload": {
+        "pool": "holdout",
+        "rulebook": "implicit",
+        "scenariosPerFamily": 2,
+        "harvest": false
+      }
+    },
+    {
+      "id": "rtx5090-qwen4-35b-coding-and-math-holdout-eval",
+      "kind": "coding-and-math-grading",
+      "minimumIntervalHours": 4,
+      "payload": {
+        "pool": "holdout",
+        "codingScenariosPerFamily": 2,
+        "mathScenariosPerFamily": 2,
+        "repairAttempts": 1,
+        "harvest": false
+      }
+    },
+    {
+      "id": "rtx5090-novelty-gated-cloud-consolidation",
+      "kind": "novelty-gated-consolidation",
+      "minimumIntervalHours": 6,
+      "payload": {
+        "minNewVerifiedEpisodes": 150
+      }
+    }
+  ]
+}

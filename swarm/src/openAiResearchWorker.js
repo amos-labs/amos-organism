@@ -116,7 +116,7 @@ export class OpenAiResearchWorker {
         body.chat_template_kwargs = { enable_thinking: false };
       } else if (reasoningEffort) {
         body.reasoning_effort = reasoningEffort;
-        body.chat_template_kwargs = { reasoning_effort: reasoningEffort };
+        body.chat_template_kwargs = { enable_thinking: true, reasoning_effort: reasoningEffort };
       }
     } else if (reasoningEffort) {
       body.reasoning_effort = reasoningEffort;
@@ -246,7 +246,7 @@ function normalizedBaseUrl(value, allowRemote) {
   if (!allowRemote && !["127.0.0.1", "localhost", "::1"].includes(url.hostname)) {
     throw new Error("Research endpoints are loopback-only unless allowRemote is explicit");
   }
-  return url.toString().replace(/\/$/, "");
+  return url.toString().replace(/\/v1\/?$/, "").replace(/\/$/, "");
 }
 
 function nonNegativeNumber(value) {

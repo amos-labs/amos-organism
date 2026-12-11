@@ -25,6 +25,9 @@ export const SLEEP_WORK_KINDS = Object.freeze([
   "organism-artifact-replay",
   "organism-qwen-phase-probes",
   "curriculum-grading",
+  "coding-and-math-grading",
+  "real-episode-intake",
+  "novelty-gated-consolidation",
   "adapter-consolidation"
 ]);
 
@@ -37,6 +40,9 @@ export const CANDIDATE_WORK_KINDS = Object.freeze([
 /** Work kinds that run from a standing order rather than a candidate gate. */
 export const STANDING_WORK_KINDS = Object.freeze([
   "curriculum-grading",
+  "coding-and-math-grading",
+  "real-episode-intake",
+  "novelty-gated-consolidation",
   "adapter-consolidation"
 ]);
 
@@ -501,4 +507,16 @@ function sum(values) {
 function roundTo(value, places) {
   const factor = 10 ** places;
   return Math.round(value * factor) / factor;
+}
+
+export function parseLlamaSlots(payload) {
+  const slots = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.slots)
+    ? payload.slots
+    : [];
+  return {
+    runningRequests: slots.filter((s) => s && (s.is_processing === true || s.state === 1)).length,
+    waitingRequests: 0
+  };
 }
