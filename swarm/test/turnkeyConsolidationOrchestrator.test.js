@@ -244,3 +244,66 @@ test("evaluateSovereignConsolidationGates authorizes GGUF promotion ONLY when BO
   assert.deepEqual(promoted.combinedBlockers, []);
   assert.match(promoted.digest, /^[0-9a-f]{64}$/);
 });
+
+test("evaluateSovereignConsolidationGates computes aggregateDeltaVsIncumbent over matched shared suites when new suites are added", () => {
+  const modelId = "qwen4-35b-a3b-stage1-pareto-r16";
+  const contract = {
+    id: "pareto-contract-r16-s20261214",
+    digest: "e".repeat(64),
+    base: { repository: "Qwen/Qwen4-35B-A3B" },
+    recipe: { seed: 20261214, adapter: { rank: 16 } }
+  };
+  const stage0Result = {
+    digest: "f".repeat(64),
+    metrics: { holdout: { supervisedTokenAccuracy: 0.995 } },
+    preferenceHistory: [{ rewardAccuracy: 0.965 }]
+  };
+  const fourSuiteIncumbent = {
+    aggregate: { candidatePassRate: 0.78 },
+    suites: {
+      humaneval: { items: 24, candidatePassed: 19, candidatePassRate: 19 / 24 },
+      gsm8k: { items: 24, candidatePassed: 22, candidatePassRate: 22 / 24 },
+      mmlu_pro: { items: 28, candidatePassed: 16, candidatePassRate: 16 / 28 },
+      ifeval: { items: 24, candidatePassed: 21, candidatePassRate: 21 / 24 }
+    }
+  };
+
+  const verdict = evaluateSovereignConsolidationGates({
+    candidateModelId: modelId,
+    adapterUri: "s3://amos-qwen-research-plane-637423327454-us-east-1/stage1/pareto/adapter",
+    contract,
+    stage0Result,
+    implicitHoldoutRun: {
+      comparison: makeHoldoutComparison({
+        modelId,
+        passRateLift: 0.2292,
+        firstAttemptPassRateLift: 0.3333,
+        pairedWins: 12,
+        pairedLosses: 1,
+        worstFamily: 0
+      })
+    },
+    explicitHoldoutRun: {
+      comparison: makeHoldoutComparison({
+        modelId,
+        passRateLift: 0.0417,
+        firstAttemptPassRateLift: 0.0833,
+        pairedWins: 2,
+        pairedLosses: 0,
+        worstFamily: 0
+      })
+    },
+    mainstreamBenchmarkReport: makeSyntheticMainstreamReport({
+      heCand: 23,
+      mbppCand: 14,
+      gsmCand: 22,
+      mmluCand: 17,
+      ifCand: 20
+    }),
+    incumbentBenchmarkReport: fourSuiteIncumbent
+  });
+
+  // Shared 100 items: candidate (23+22+17+20)/100 = 0.82 vs incumbent (19+22+16+21)/100 = 0.78 => +0.04
+  assert.equal(verdict.mainstreamBenchmarkVerdict.metrics.aggregateDeltaVsIncumbent, 0.04);
+  assert.equal(verdict.eligibleForGgufPromotion, true);
+});
