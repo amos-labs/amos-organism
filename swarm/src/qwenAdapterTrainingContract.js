@@ -339,7 +339,17 @@ export function normalizePreferenceOptimization(input, normalizedDataset = null)
     anchorWeight: boundedNumber(pref.anchorWeight ?? 0.25, "preferenceOptimization.anchorWeight", 0, 2.0),
     learningRate: positiveNumber(pref.learningRate ?? 0.00002, "preferenceOptimization.learningRate", 1e-7, 5e-4),
     microBatchSize: integer(pref.microBatchSize ?? 1, "preferenceOptimization.microBatchSize", 1, 8),
-    gradientAccumulationSteps: integer(pref.gradientAccumulationSteps ?? 8, "preferenceOptimization.gradientAccumulationSteps", 1, 64)
+    gradientAccumulationSteps: integer(pref.gradientAccumulationSteps ?? 8, "preferenceOptimization.gradientAccumulationSteps", 1, 64),
+    ...(pref.lengthNormalized !== undefined
+      ? {
+          lengthNormalized: (() => {
+            if (typeof pref.lengthNormalized !== "boolean") {
+              throw new Error("preferenceOptimization.lengthNormalized must be boolean");
+            }
+            return pref.lengthNormalized;
+          })()
+        }
+      : {})
   };
   if (normalizedDataset) {
     const prefFile = normalizedDataset.files?.trainingPreference;

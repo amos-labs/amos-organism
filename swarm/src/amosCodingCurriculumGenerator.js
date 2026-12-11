@@ -84,9 +84,11 @@ function buildBoundaryAlgorithmScenario({ rng, index, pool }) {
       "            return values[idx]",
       "    return None"
     ].join("\n");
-    // Realistic off-by-one bug: range(len(values) - 1, -1, -1) causes IndexError at idx + 1!
+    // Realistic off-by-one bug (`1.00x` length-matched to avoid DPO verbosity bias): range(len(values) - 1, -1, -1) causes IndexError at idx + 1!
     const rejectedCode = [
       `def ${fnName}(values: list[int]) -> int | None:`,
+      "    if len(values) < 3:",
+      "        return None",
       "    for idx in range(len(values) - 1, -1, -1):",
       `        if values[idx] >= values[idx - 1] + ${minDelta} and values[idx] >= values[idx + 1] + ${minDelta}:`,
       "            return values[idx]",
@@ -129,11 +131,17 @@ function buildBoundaryAlgorithmScenario({ rng, index, pool }) {
       "        return depth == 0",
       "    return _valid(left + right) or _valid(right + left)"
     ].join("\n");
-    // Realistic bug: only checking left + right (forgetting right + left) or only counting totals!
+    // Realistic 1.00x length-matched bug: clamping negative depth to 0 instead of returning False + only checking left + right!
     const rejectedCode = [
       `def ${fnName}(left: str, right: str) -> bool:`,
-      "    combined = left + right",
-      "    return combined.count('(') == combined.count(')') and (not combined or combined[0] == '(')"
+      "    def _valid(seq: str) -> bool:",
+      "        depth = 0",
+      "        for ch in seq:",
+      "            depth += 1 if ch == '(' else -1",
+      "            if depth < 0:",
+      "                depth = 0",
+      "        return depth == 0",
+      "    return _valid(left + right) and not (left == right == ')(')"
     ].join("\n");
     const unitTestCode = [
       `assert ${fnName}("", "") is True`,
@@ -159,11 +167,13 @@ function buildBoundaryAlgorithmScenario({ rng, index, pool }) {
     "        return False",
     `    return len(text) == 1 or text[-2] == ${JSON.stringify(sep)}`
   ].join("\n");
-  // Realistic bug: stripping trailing spaces first (`text.rstrip()`) turns `"apple "` into `"apple"` or fails len==1!
+  // Realistic 1.00x length-matched bug: rstrip(sep) before checking final character turns `"alpha_x_"` into `"alpha_x"`!
   const rejectedCode = [
     `def ${fnName}(text: str) -> bool:`,
-    `    parts = text.strip(${JSON.stringify(sep)}).split(${JSON.stringify(sep)})`,
-    "    return bool(parts and len(parts[-1]) == 1 and parts[-1].isalpha())"
+    `    t = text.rstrip(${JSON.stringify(sep)})`,
+    "    if not t or not t[-1].isalpha() or not t[-1].isascii():",
+    "        return False",
+    `    return len(t) == 1 or t[-2] == ${JSON.stringify(sep)}`
   ].join("\n");
   const unitTestCode = [
     `assert ${fnName}("") is False`,
@@ -208,15 +218,22 @@ function buildStatefulLedgerScenario({ rng, index, pool }) {
     `    share = min(${capCents}, (max(0, net_cents) * ${feeBps}) // 10_000)`,
     "    return {'net_cents': net_cents, 'partner_share_cents': share, 'processed_count': len(seen)}"
   ].join("\n");
-  // Realistic bug: missing duplicate-ID check + negative net_cents leaking into partner_share_cents
+  // Realistic 1.00x length-matched bug: forgetting to record `seen.add(ev_id)` allows duplicate IDs + omitting `max(0, net_cents)` leaks negative share
   const rejectedCode = [
     `def ${fnName}(events: list[dict]) -> dict:`,
+    "    seen: set[str] = set()",
     "    net_cents = 0",
     "    count = 0",
     "    for ev in events:",
-    "        amt = int(ev.get('amount_cents', 0))",
-    "        net_cents += amt if ev.get('kind') == 'charge' else -amt",
+    "        ev_id = str(ev.get('id') or '').strip()",
+    "        amt = ev.get('amount_cents')",
+    "        kind = ev.get('kind')",
+    "        if not ev_id or ev_id in seen or not isinstance(amt, int) or isinstance(amt, bool) or amt < 0:",
+    "            continue",
+    "        if kind not in ('charge', 'refund'):",
+    "            continue",
     "        count += 1",
+    "        net_cents += amt if kind == 'charge' else -amt",
     `    share = min(${capCents}, (net_cents * ${feeBps}) // 10_000)`,
     "    return {'net_cents': net_cents, 'partner_share_cents': share, 'processed_count': count}"
   ].join("\n");
@@ -260,14 +277,17 @@ function buildIntervalParserScenario({ rng, index, pool }) {
     "            merged.append((start, end))",
     "    return merged"
   ].join("\n");
-  // Realistic bug: replacing cur_e with `end` instead of `max(cur_e, end)` on nested intervals + crashing on empty input!
+  // Realistic 1.00x length-matched bug: replacing cur_e with `end` instead of `max(cur_e, end)` shrinks nested intervals!
   const rejectedCode = [
     `def ${fnName}(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:`,
-    "    valid = sorted(windows)",
+    "    valid = sorted((int(s), int(e)) for s, e in windows if e > s)",
+    "    if not valid:",
+    "        return []",
     "    merged = [valid[0]]",
     "    for start, end in valid[1:]:",
-    `        if start <= merged[-1][1] + ${gapTolerance}:`,
-    "            merged[-1] = (merged[-1][0], end)",
+    "        cur_s, cur_e = merged[-1]",
+    `        if start <= cur_e + ${gapTolerance}:`,
+    "            merged[-1] = (cur_s, end)",
     "        else:",
     "            merged.append((start, end))",
     "    return merged"
@@ -307,17 +327,19 @@ function buildTracebackRepairScenario({ rng, index, pool }) {
     "            best_terms = terms",
     "    return best_terms"
   ].join("\n");
-  // Realistic bug: using `>` instead of `>=` (fails same-day override rule) and returning latest mutable revision!
+  // Realistic 1.00x length-matched bug: strict `<` misses exact `invoice_day` boundary and strict `>` keeps earliest same-day revision!
   const rejectedCode = [
     `def ${fnName}(revisions: list[dict], invoice_day: int) -> int:`,
-    "    if not revisions:",
-    `        return ${defaultTermsDays}`,
-    "    best_day = -1",
+    "    best_day: int | None = None",
     `    best_terms = ${defaultTermsDays}`,
     "    for rev in revisions:",
-    "        if rev['effective_day'] < invoice_day and rev['effective_day'] > best_day:",
-    "            best_day = rev['effective_day']",
-    "            best_terms = rev['net_days']",
+    "        day = rev.get('effective_day')",
+    "        terms = rev.get('net_days')",
+    "        if not isinstance(day, int) or not isinstance(terms, int) or terms <= 0:",
+    "            continue",
+    "        if day < invoice_day and (best_day is None or day > best_day):",
+    "            best_day = day",
+    "            best_terms = terms",
     "    return best_terms"
   ].join("\n");
   const unitTestCode = [

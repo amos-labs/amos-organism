@@ -28,6 +28,16 @@ export const AMOS_GENERAL_MATH_FAMILIES = Object.freeze([
   "satisfy-verifiable-structural-constraints"
 ]);
 
+/**
+ * Default training-safe general/math family list: retains 1.00x length-matched
+ * quantitative reasoning while excluding narrow synthetic markdown-heading
+ * templates (`satisfy-verifiable-structural-constraints`) from SFT/DPO injection
+ * so general `IFEval` casing, quoting, and word-count habits are never hijacked.
+ */
+export const AMOS_QUANTITATIVE_ONLY_FAMILIES = Object.freeze([
+  "solve-multi-step-quantitative-reasoning"
+]);
+
 const POOLS = Object.freeze(["training", "holdout"]);
 
 function createRng(seedText) {
@@ -86,10 +96,17 @@ function buildQuantitativeScenario({ rng, index }) {
       `#### ${goldAnswer}`
     ].join("\n");
 
+    // 1.00x length-matched 5-step arithmetic bug: refunds 1 seat per refunded workspace instead of all bundled seats per workspace
+    const grossBundledSeats = baseWorkspaces * seatsPerWorkspace;
+    const grossBundledRev = grossBundledSeats * baseSeatPrice;
+    const wrongBundledSeats = grossBundledSeats - refundedWorkspaces;
+    const wrongBundledRev = grossBundledRev - refundedWorkspaces * baseSeatPrice;
     const rejectedText = [
-      `1. Initial bundled seats: ${baseWorkspaces} * ${seatsPerWorkspace} = ${baseWorkspaces * seatsPerWorkspace} seats ($${baseWorkspaces * seatsPerWorkspace * baseSeatPrice}).`,
-      `2. Subtract ${refundedWorkspaces} refunded units at $${baseSeatPrice}: $${baseWorkspaces * seatsPerWorkspace * baseSeatPrice - refundedWorkspaces * baseSeatPrice}.`,
-      `3. Add ${extraSeats} overflow seats at $${extraSeatPrice} ($${expansionRevenue}): $${wrongAnswer}.`,
+      `1. Initial provisioned workspaces (${baseWorkspaces}) minus ${refundedWorkspaces} refunded single seats: ${wrongBundledSeats} active seats.`,
+      `2. Bundled seat count before expansion: ${baseWorkspaces} * ${seatsPerWorkspace} - ${refundedWorkspaces} = ${wrongBundledSeats} seats.`,
+      `3. Bundled standard seat revenue: $${grossBundledRev} - $${refundedWorkspaces * baseSeatPrice} = $${wrongBundledRev}.`,
+      `4. Overflow seat revenue: ${extraSeats} * $${extraSeatPrice} = $${expansionRevenue}.`,
+      `5. Total net settled revenue: $${wrongBundledRev} + $${expansionRevenue} = $${wrongAnswer}.`,
       `#### ${wrongAnswer}`
     ].join("\n");
 
@@ -129,9 +146,9 @@ function buildQuantitativeScenario({ rng, index }) {
     ].join("\n");
 
     const rejectedText = [
-      `1. Net percentage change across Week 2 and Week 3: +${gainPct}% - ${lossPct}% = ${gainPct - lossPct}%.`,
-      `2. Week 3 total jobs: ${baseUnits} * ${100 + gainPct - lossPct} / 100 = ${wrongAdditive + reserveFixed}.`,
-      `3. Subtract ${reserveFixed} quarantined jobs: ${wrongAdditive}.`,
+      `1. Week 2 throughput (+${gainPct}% over ${baseUnits}): ${baseUnits} * ${100 + gainPct} / 100 = ${afterGain} jobs.`,
+      `2. Week 3 total throughput (-${lossPct}% applied additively to Week 1): ${baseUnits} * ${100 + gainPct - lossPct} / 100 = ${wrongAdditive + reserveFixed} jobs.`,
+      `3. Non-quarantined Week 3 jobs: ${wrongAdditive + reserveFixed} - ${reserveFixed} = ${wrongAdditive}.`,
       `#### ${wrongAdditive}`
     ].join("\n");
 
@@ -172,9 +189,14 @@ function buildQuantitativeScenario({ rng, index }) {
     `#### ${goldAnswer}`
   ].join("\n");
 
+  const ceilBatches = Math.ceil(totalItems / fullBatchSize);
+  const extraBatchCost = distinctWrong - fullBatches * costPerFullBatch;
   const rejectedText = [
-    `1. Batches required to cover ${totalItems} documents at ${fullBatchSize} per batch: ${Math.ceil(totalItems / fullBatchSize)} batches.`,
-    `2. Total cost at $${costPerFullBatch} per batch: $${distinctWrong}.`,
+    `1. Complete ${fullBatchSize}-document batches: floor(${totalItems} / ${fullBatchSize}) = ${fullBatches} batches (covering ${fullBatches * fullBatchSize} documents).`,
+    `2. Leftover documents (${remainder}) rounded up to ${ceilBatches - fullBatches} extra full batch (${ceilBatches} total batches).`,
+    `3. Full-batch base cost: ${fullBatches} * $${costPerFullBatch} = $${fullBatches * costPerFullBatch}.`,
+    `4. Leftover rounded batch cost: ${ceilBatches - fullBatches} * $${extraBatchCost} = $${extraBatchCost}.`,
+    `5. Total processing cost: $${fullBatches * costPerFullBatch} + $${extraBatchCost} = $${distinctWrong}.`,
     `#### ${distinctWrong}`
   ].join("\n");
 
