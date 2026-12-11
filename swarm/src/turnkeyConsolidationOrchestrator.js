@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import { copyFile, link, mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { digestResearchValue } from "./experimentProtocol.js";
 import { createAdapterCandidate, recordAdapterGate } from "./adapterCandidates.js";
 import {
@@ -8,6 +11,7 @@ import {
   DEFAULT_MAINSTREAM_BENCHMARK_THRESHOLDS,
   evaluateMainstreamBenchmarkGate
 } from "./mainstreamBenchmarkGate.js";
+import { openSwarmLearningStore } from "./swarmLearningStore.js";
 
 /**
  * Turnkey Autonomous Cloud Consolidation Orchestrator.
@@ -754,4 +758,69 @@ PYPROBE
 ROLLBACK_ARMED=0
 echo "PROD_LORA_ROLLOUT_SUCCEEDED:\${PROBE_JSON}"
 `;
+}
+
+async function linkOrCopyImmutable(srcPath, destPath) {
+  if (existsSync(destPath)) return;
+  await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+  try {
+    await link(srcPath, destPath);
+  } catch (err) {
+    if (err?.code === "EEXIST") return;
+    await copyFile(srcPath, destPath);
+  }
+}
+
+/**
+ * Stage an isolated per-generation SwarmLearningStore at `runStorePath` from a
+ * persistent live store (`sourceStorePath`), carrying over all real & on-policy
+ * episodes (`sourceClass !== "rights-cleared-synthetic"`) and their referenced
+ * training-example blobs while omitting stale synthetic curriculum `.ref` IDs
+ * so fresh generation-seeded curricula can be recorded without mutating the
+ * live daemon store or colliding on immutable `.ref` names.
+ */
+export async function stageIsolatedConsolidationStore({
+  sourceStorePath,
+  runStorePath
+}) {
+  if (!runStorePath) {
+    throw new Error("runStorePath is required");
+  }
+  const resolvedRun = resolve(runStorePath);
+  if (!sourceStorePath || resolve(sourceStorePath) === resolvedRun || !existsSync(sourceStorePath)) {
+    return openSwarmLearningStore(resolvedRun);
+  }
+
+  const sourceStore = await openSwarmLearningStore(sourceStorePath);
+  const runStore = await openSwarmLearningStore(resolvedRun);
+  const episodes = await sourceStore.listEpisodes();
+
+  for (const ep of episodes) {
+    if (ep.dataPolicy?.sourceClass === "rights-cleared-synthetic") {
+      continue;
+    }
+    await linkOrCopyImmutable(
+      sourceStore.objectPath(ep.digest),
+      runStore.objectPath(ep.digest)
+    );
+    for (const trace of ep.traces || []) {
+      if (trace?.digest && SHA256_LOWER.test(trace.digest)) {
+        const srcBlob = sourceStore.blobPath(trace.digest);
+        if (existsSync(srcBlob)) {
+          await linkOrCopyImmutable(srcBlob, runStore.blobPath(trace.digest));
+        }
+      }
+    }
+    const refPath = join(runStore.episodesDirectory, `${ep.id}.ref`);
+    if (existsSync(refPath)) {
+      const existing = (await readFile(refPath, "utf8")).trim();
+      if (existing !== ep.digest) {
+        throw new Error(`Conflicting staged episode ref ${refPath}`);
+      }
+    } else {
+      await writeFile(refPath, `${ep.digest}\n`, { encoding: "utf8", mode: 0o600 });
+    }
+  }
+
+  return runStore;
 }
