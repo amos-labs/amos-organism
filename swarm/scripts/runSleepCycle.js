@@ -82,7 +82,13 @@ const consentedTenants = (
   .map((s) => s.trim())
   .filter(Boolean);
 const noveltyThreshold = integerOption("--novelty-threshold", 150, 1, 100_000);
-const consolidationCmd = option("--consolidation-cmd");
+const turnkeyConsolidation = flag("--turnkey-consolidation");
+const turnkeyScriptPath = resolve(swarmRoot, "scripts/runTurnkeyConsolidation.js");
+const consolidationCmd =
+  option("--consolidation-cmd") ||
+  (turnkeyConsolidation
+    ? `${JSON.stringify(process.execPath)} ${JSON.stringify(turnkeyScriptPath)} --store ${JSON.stringify(storePath)}`
+    : null);
 const harvest = !flag("--no-harvest");
 const episodeLimit = integerOption("--episode-limit", 8, 1, 1_000);
 const policy = normalizeSleepPolicy({
