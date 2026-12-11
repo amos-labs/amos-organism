@@ -83,11 +83,13 @@ const consentedTenants = (
   .filter(Boolean);
 const noveltyThreshold = integerOption("--novelty-threshold", 150, 1, 100_000);
 const turnkeyConsolidation = flag("--turnkey-consolidation");
+const deployProdOnPromote =
+  flag("--deploy-prod-on-promote") || process.env.AMOS_DEPLOY_PROD_ON_PROMOTE === "1";
 const turnkeyScriptPath = resolve(swarmRoot, "scripts/runTurnkeyConsolidation.js");
 const consolidationCmd =
   option("--consolidation-cmd") ||
   (turnkeyConsolidation
-    ? `${JSON.stringify(process.execPath)} ${JSON.stringify(turnkeyScriptPath)} --store ${JSON.stringify(storePath)}`
+    ? `${JSON.stringify(process.execPath)} ${JSON.stringify(turnkeyScriptPath)} --store ${JSON.stringify(storePath)}${deployProdOnPromote ? " --deploy-prod-on-promote" : ""}`
     : null);
 const harvest = !flag("--no-harvest");
 const episodeLimit = integerOption("--episode-limit", 8, 1, 1_000);
