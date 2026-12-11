@@ -163,7 +163,7 @@ async function main() {
         learningRate: 0.00002,
         microBatchSize: 1,
         gradientAccumulationSteps: 8,
-        lengthNormalized: true
+        ...(hasFlag("--length-normalized-dpo") ? { lengthNormalized: true } : {})
       }
     })
   );
