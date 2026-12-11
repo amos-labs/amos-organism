@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import {
+  generateCurriculumScenarios,
+  recordCurriculumScenarios,
+  validateToolCatalog
+} from "../src/amosCurriculumGenerator.js";
+import { readFile } from "node:fs/promises";
 import { digestResearchValue } from "../src/experimentProtocol.js";
+import { createSwarmLearningEpisode } from "../src/swarmLearningArena.js";
+import { openSwarmLearningStore } from "../src/swarmLearningStore.js";
 import {
   DEFAULT_PARETO_CONSOLIDATION_RECIPE,
   evaluateSovereignConsolidationGates,
   generateProdServingRolloutScript,
   generateRemoteSovereignE2eScript,
+  stageIsolatedConsolidationStore,
   TURNKEY_CONSOLIDATION_RECEIPT_SCHEMA,
   updateModelsIniWithLora
 } from "../src/turnkeyConsolidationOrchestrator.js";
@@ -367,4 +379,73 @@ test("generateProdServingRolloutScript enforces SHA-256 precheck, 3 live smoke p
       }),
     /lowercase 64-hex SHA-256/
   );
+});
+
+test("stageIsolatedConsolidationStore carries real/on-policy episodes while dropping stale synthetic curriculum refs so new seeds never collide", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "amos-stage-store-"));
+  try {
+    const catalog = validateToolCatalog(
+      JSON.parse(
+        await readFile(new URL("../benchmarks/amos-tool-catalog-v1.json", import.meta.url), "utf8")
+      )
+    );
+    const liveStorePath = join(workDir, "live-store");
+    const runStorePath = join(workDir, "consolidation", "run-1", "store");
+    const liveStore = await openSwarmLearningStore(liveStorePath);
+
+    // Seed old synthetic curriculum (seed A) + one real/on-policy harvested episode into liveStore
+    const oldSynthetic = generateCurriculumScenarios({
+      catalog,
+      scenariosPerFamily: 1,
+      seed: "old-seed-dec-06",
+      pool: "training",
+      rulebook: "explicit"
+    });
+    await recordCurriculumScenarios({
+      store: liveStore,
+      scenarios: oldSynthetic,
+      catalog,
+      treatmentId: "amos-native-stage1-curriculum-v1"
+    });
+
+    const sampleEp = (await liveStore.listEpisodes())[0];
+    await liveStore.recordEpisode(
+      createSwarmLearningEpisode({
+        ...sampleEp,
+        id: "harvest-curriculum-grading-0001",
+        treatmentId: "amos-native-harvested-pairs-v1",
+        dataPolicy: {
+          ...sampleEp.dataPolicy,
+          sourceClass: "internal-authorized"
+        }
+      })
+    );
+
+    const staged = await stageIsolatedConsolidationStore({
+      sourceStorePath: liveStorePath,
+      runStorePath
+    });
+    const beforeNewCurriculum = await staged.listEpisodes();
+    assert.equal(beforeNewCurriculum.length, 1);
+    assert.equal(beforeNewCurriculum[0].id, "harvest-curriculum-grading-0001");
+
+    // Recording a brand-new generation seed into staged must succeed cleanly without EEXIST mismatch
+    const newSynthetic = generateCurriculumScenarios({
+      catalog,
+      scenariosPerFamily: 1,
+      seed: "new-generation-seed-dec-11",
+      pool: "training",
+      rulebook: "explicit"
+    });
+    await recordCurriculumScenarios({
+      store: staged,
+      scenarios: newSynthetic,
+      catalog,
+      treatmentId: "amos-native-stage1-curriculum-v1"
+    });
+    const afterNewCurriculum = await staged.listEpisodes();
+    assert.equal(afterNewCurriculum.length, 1 + newSynthetic.length);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 });

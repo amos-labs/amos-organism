@@ -38,12 +38,12 @@ import {
   createQwenAdapterStageOneContract,
   validateQwenAdapterStageOneContract
 } from "../src/qwenAdapterTrainingContract.js";
-import { openSwarmLearningStore } from "../src/swarmLearningStore.js";
 import {
   DEFAULT_PARETO_CONSOLIDATION_RECIPE,
   evaluateSovereignConsolidationGates,
   generateProdServingRolloutScript,
-  generateRemoteSovereignE2eScript
+  generateRemoteSovereignE2eScript,
+  stageIsolatedConsolidationStore
 } from "../src/turnkeyConsolidationOrchestrator.js";
 import { prepareBalancedSovereignTrainingRun } from "../src/unattendedConsolidationPipeline.js";
 
@@ -60,7 +60,7 @@ const hasFlag = (flag) => process.argv.includes(flag);
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
-  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 13);
   const runId = option("--run-id", `auto-qwen4-sovereign-${stamp}`);
   const seed = Number(option("--seed", "20261214"));
   const rank = Number(option("--rank", String(DEFAULT_PARETO_CONSOLIDATION_RECIPE.rank)));
@@ -160,7 +160,11 @@ async function main() {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const store = await openSwarmLearningStore(sourceStorePath);
+  const runStorePath = join(stateRoot, "store");
+  const store = await stageIsolatedConsolidationStore({
+    sourceStorePath,
+    runStorePath
+  });
   const prepared = await prepareBalancedSovereignTrainingRun({
     store,
     plan,
