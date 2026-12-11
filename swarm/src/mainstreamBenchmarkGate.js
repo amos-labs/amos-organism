@@ -69,6 +69,13 @@ export const MAINSTREAM_BENCHMARK_CATALOG = Object.freeze({
     runner: "direct-python-sandbox",
     harborDataset: null
   }),
+  mbpp_sanitized: Object.freeze({
+    id: "mbpp_sanitized",
+    label: "Google MBPP-Sanitized",
+    domain: "coding",
+    runner: "direct-python-sandbox",
+    harborDataset: null
+  }),
   // General reasoning, math & instruction-following harnesses
   gsm8k: Object.freeze({
     id: "gsm8k",
@@ -184,7 +191,7 @@ export function buildMainstreamBenchmarkExecutionPlan({
     endpointUrl,
     seed,
     models,
-    directGeneralSuites: ["humaneval", "gsm8k", "mmlu_pro", "ifeval"],
+    directGeneralSuites: ["humaneval", "mbpp_sanitized", "gsm8k", "mmlu_pro", "ifeval"],
     harborDatasets,
     harborTaskSampleSize,
     harborCommands

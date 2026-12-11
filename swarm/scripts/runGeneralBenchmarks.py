@@ -63,16 +63,22 @@ def chat_completion(endpoint: str, model: str, prompt: str, max_tokens: int = 10
 CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
+def _header_prefix_before_entry(prompt_header: str, entry_point: str) -> str:
+    marker = f"def {entry_point}"
+    if marker in prompt_header:
+        return prompt_header[: prompt_header.index(marker)].rstrip()
+    return "\n".join(
+        line for line in prompt_header.splitlines()
+        if line.startswith(("import ", "from "))
+    )
+
+
 def extract_python_solution(response_text: str, prompt_header: str, entry_point: str) -> str:
+    prefix = _header_prefix_before_entry(prompt_header, entry_point)
     blocks = CODE_BLOCK_RE.findall(response_text)
     for b in blocks:
         if f"def {entry_point}" in b:
-            # Ensure standard imports from prompt_header are included if omitted in block
-            header_imports = "\n".join(
-                line for line in prompt_header.splitlines()
-                if line.startswith("import ") or line.startswith("from ")
-            )
-            return f"{header_imports}\n\n{b}\n"
+            return f"{prefix}\n\n{b}\n" if prefix else f"{b}\n"
     if blocks:
         code = blocks[0]
         if not code.lstrip().startswith(("def ", "import ", "from ", "class ")):
@@ -84,11 +90,7 @@ def extract_python_solution(response_text: str, prompt_header: str, entry_point:
         return f"{prompt_header}\n{code}\n"
     if f"def {entry_point}" in response_text:
         idx = response_text.index(f"def {entry_point}")
-        header_imports = "\n".join(
-            line for line in prompt_header.splitlines()
-            if line.startswith("import ") or line.startswith("from ")
-        )
-        return f"{header_imports}\n\n{response_text[idx:]}\n"
+        return f"{prefix}\n\n{response_text[idx:]}\n" if prefix else f"{response_text[idx:]}\n"
     return f"{prompt_header}\n{response_text}\n"
 
 
@@ -111,6 +113,56 @@ def verify_humaneval(row: dict[str, Any], response_text: str) -> tuple[bool, str
         )
         if proc.returncode == 0:
             return True, "all-unit-tests-passed"
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return False, (err[-1][:180] if err else f"exit-{proc.returncode}")
+    except subprocess.TimeoutExpired:
+        return False, "timeout-10s"
+    finally:
+        Path(script_path).unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# 1B. Google MBPP-Sanitized (Human-Verified Python Functions)
+# ---------------------------------------------------------------------------
+MBPP_CALL_RE = re.compile(r"assert\s+(?:not\s+)?\(*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+def extract_mbpp_signature(row: dict[str, Any]) -> tuple[str, str]:
+    entry = ""
+    for tst in row.get("test_list") or []:
+        m = MBPP_CALL_RE.search(str(tst))
+        if m:
+            entry = m.group(1)
+            break
+    code = str(row.get("code") or "")
+    if entry:
+        sig_m = re.search(rf"^(def\s+{re.escape(entry)}\s*\([^\n]*\)\s*:)", code, flags=re.MULTILINE)
+        if sig_m:
+            return entry, sig_m.group(1)
+    first_def = re.search(r"^(def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^\n]*\)\s*:)", code, flags=re.MULTILINE)
+    if first_def:
+        return first_def.group(2), first_def.group(1)
+    return entry or "solution", f"def {entry or 'solution'}(*args):"
+
+
+def verify_mbpp(row: dict[str, Any], response_text: str) -> tuple[bool, str]:
+    blocks = CODE_BLOCK_RE.findall(response_text)
+    body = blocks[0] if blocks else response_text
+    imports = "\n".join(row.get("test_imports") or [])
+    tests = "\n".join(row.get("test_list") or [])
+    program = f"{imports}\n\n{body}\n\n{tests}\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+        tf.write(program)
+        script_path = tf.name
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", script_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return True, "all-mbpp-assertions-passed"
         err = (proc.stderr or proc.stdout or "").strip().splitlines()
         return False, (err[-1][:180] if err else f"exit-{proc.returncode}")
     except subprocess.TimeoutExpired:
@@ -286,7 +338,7 @@ def verify_ifeval(row: dict[str, Any], response_text: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # Dataset Loader & Deterministic Stratified Sampler
 # ---------------------------------------------------------------------------
-def load_benchmark_suites(seed: int, n_humaneval: int, n_gsm8k: int, n_mmlu: int, n_ifeval: int) -> dict[str, list[dict[str, Any]]]:
+def load_benchmark_suites(seed: int, n_humaneval: int, n_gsm8k: int, n_mmlu: int, n_ifeval: int, n_mbpp: int = 0) -> dict[str, list[dict[str, Any]]]:
     from datasets import load_dataset
 
     rng = random.Random(seed)
@@ -297,6 +349,12 @@ def load_benchmark_suites(seed: int, n_humaneval: int, n_gsm8k: int, n_mmlu: int
         rng_he = random.Random(seed + 101)
         sampled_he = rng_he.sample(he_ds, min(n_humaneval, len(he_ds)))
         suites["humaneval"] = sorted(sampled_he, key=lambda r: r["task_id"])
+
+    if n_mbpp > 0:
+        mbpp_ds = list(load_dataset("google-research-datasets/mbpp", "sanitized", split="test"))
+        rng_mb = random.Random(seed + 151)
+        sampled_mb = rng_mb.sample(mbpp_ds, min(n_mbpp, len(mbpp_ds)))
+        suites["mbpp_sanitized"] = sorted(sampled_mb, key=lambda r: int(r["task_id"]))
 
     if n_gsm8k > 0:
         gsm_ds = list(load_dataset("openai/gsm8k", "main", split="test"))
@@ -343,6 +401,17 @@ def build_prompt(suite_name: str, row: dict[str, Any]) -> tuple[str, int, str]:
             f"```python\n{row['prompt']}\n```"
         )
         return prompt, 2048, str(row["task_id"])
+    if suite_name == "mbpp_sanitized":
+        _, sig_line = extract_mbpp_signature(row)
+        imports_hint = "\n".join(row.get("test_imports") or [])
+        starter = f"{imports_hint}\n{sig_line}".strip()
+        prompt = (
+            "Implement the following Python 3 function cleanly so that it handles all standard and boundary cases.\n"
+            "Return ONLY a valid ```python ... ``` code block containing the complete function implementation.\n\n"
+            f"Specification: {row['prompt']}\n"
+            f"Required signature:\n```python\n{starter}\n```"
+        )
+        return prompt, 2048, f"MBPP/{row['task_id']}"
     if suite_name == "gsm8k":
         prompt = (
             "Solve the following math problem step by step. Keep your reasoning concise, and end your response with "
@@ -369,6 +438,8 @@ def build_prompt(suite_name: str, row: dict[str, Any]) -> tuple[str, int, str]:
 def verify_item(suite_name: str, row: dict[str, Any], text: str) -> tuple[bool, str]:
     if suite_name == "humaneval":
         return verify_humaneval(row, text)
+    if suite_name == "mbpp_sanitized":
+        return verify_mbpp(row, text)
     if suite_name == "gsm8k":
         return verify_gsm8k(row, text)
     if suite_name == "mmlu_pro":
@@ -385,6 +456,7 @@ def main() -> int:
     ap.add_argument("--candidate-model", default="qwen4-35b-a3b-stage1-2-r32")
     ap.add_argument("--seed", type=int, default=20261210)
     ap.add_argument("--n-humaneval", type=int, default=35)
+    ap.add_argument("--n-mbpp", type=int, default=0)
     ap.add_argument("--n-gsm8k", type=int, default=35)
     ap.add_argument("--n-mmlu", type=int, default=42)
     ap.add_argument("--n-ifeval", type=int, default=30)
@@ -398,6 +470,7 @@ def main() -> int:
         n_gsm8k=args.n_gsm8k,
         n_mmlu=args.n_mmlu,
         n_ifeval=args.n_ifeval,
+        n_mbpp=args.n_mbpp,
     )
     counts = {k: len(v) for k, v in suites.items()}
     print(f"[general-benchmarks] Loaded official HF suites: {counts}", flush=True)
