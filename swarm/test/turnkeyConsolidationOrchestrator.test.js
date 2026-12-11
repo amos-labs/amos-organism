@@ -109,13 +109,13 @@ function makeHoldoutComparison({ modelId, passRateLift, firstAttemptPassRateLift
 
 test("DEFAULT_PARETO_CONSOLIDATION_RECIPE pins rank=16 and KL-tethered DPO beta=0.30", () => {
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.rank, 16);
-  assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.sftLearningRate, 0.000035);
+  assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.sftLearningRate, 0.000025);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.dpoBeta, 0.30);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.dpoLearningRate, 0.000005);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.dpoAnchorWeight, 0.50);
 });
 
-test("generateRemoteSovereignE2eScript enforces fail-closed shutdown -h now trap and rejects shell injection", () => {
+test("generateRemoteSovereignE2eScript enforces fail-closed shutdown -h now trap, unclipped panel sizes, and rejects shell injection", () => {
   const script = generateRemoteSovereignE2eScript({
     runId: "stage1-5-qwen4-sovereign-20261211",
     contractId: "stage1-5-qwen4-sovereign-20261211-r16-s20261214",
@@ -124,8 +124,9 @@ test("generateRemoteSovereignE2eScript enforces fail-closed shutdown -h now trap
   });
   assert.match(script, /trap cleanup EXIT/);
   assert.match(script, /shutdown -h now/);
-  assert.match(script, /--n-mbpp 24/);
-  assert.match(script, /--n-humaneval 24/);
+  assert.match(script, /--per-family 10/);
+  assert.match(script, /--n-mbpp 50/);
+  assert.match(script, /--n-humaneval 50/);
 
   assert.throws(
     () =>
