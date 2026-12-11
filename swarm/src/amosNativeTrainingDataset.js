@@ -19,6 +19,7 @@ export const SYNTHETIC_CURRICULUM_TREATMENT_IDS = new Set([
   "amos-native-stage1-general-math-curriculum-v1",
   "amos-native-stage1-general-math-curriculum-v1-repair",
   "amos-native-harvested-pairs-v1",
+  "amos-native-on-policy-coding-math-harvest-v1",
   "amos-owned-qwen-swarm-curriculum-v1",
   "terminal-bench-holographic-swarm-v1"
 ]);
@@ -649,13 +650,12 @@ function splitWithinFamily(examples, evaluationEligibleByDigest = new Map()) {
   return splits;
 }
 
-function applySyntheticCapPerFamily(splits, realBusinessByDigest, capPerFamily) {
-  if (capPerFamily === null || capPerFamily === undefined) return splits;
-  const realTraining = [];
+function capSplitSyntheticPerFamily(splitExamples, realBusinessByDigest, capPerFamily) {
+  const realRows = [];
   const syntheticByFamily = new Map();
-  for (const example of splits.training) {
+  for (const example of splitExamples) {
     if (realBusinessByDigest.get(example.digest)) {
-      realTraining.push(example);
+      realRows.push(example);
       continue;
     }
     const bucket = syntheticByFamily.get(example.taskFamily) || [];
@@ -694,8 +694,18 @@ function applySyntheticCapPerFamily(splits, realBusinessByDigest, capPerFamily) 
     }
     selectedSynthetic.push(...picked);
   }
-  const training = [...realTraining, ...selectedSynthetic].sort((l, r) => l.digest.localeCompare(r.digest));
-  return { ...splits, training };
+  return [...realRows, ...selectedSynthetic].sort((l, r) => l.digest.localeCompare(r.digest));
+}
+
+function applySyntheticCapPerFamily(splits, realBusinessByDigest, capPerFamily) {
+  if (capPerFamily === null || capPerFamily === undefined) return splits;
+  const evalCapPerFamily = Math.max(8, Math.ceil(capPerFamily * 0.25));
+  return {
+    ...splits,
+    training: capSplitSyntheticPerFamily(splits.training, realBusinessByDigest, capPerFamily),
+    validation: capSplitSyntheticPerFamily(splits.validation, realBusinessByDigest, evalCapPerFamily),
+    holdout: capSplitSyntheticPerFamily(splits.holdout, realBusinessByDigest, evalCapPerFamily)
+  };
 }
 
 function applyRealEpisodeUpsampling(splits, realBusinessByDigest, factor) {

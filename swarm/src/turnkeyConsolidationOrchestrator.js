@@ -32,7 +32,7 @@ export const TURNKEY_CONSOLIDATION_RECEIPT_VERSION = 1;
 export const DEFAULT_PARETO_CONSOLIDATION_RECIPE = Object.freeze({
   rank: 16,
   epochs: 1,
-  sftLearningRate: 0.000035,
+  sftLearningRate: 0.000025,
   weightDecay: 0.01,
   dpoBeta: 0.30,
   dpoAnchorWeight: 0.50,
@@ -65,12 +65,12 @@ export function generateRemoteSovereignE2eScript({
   bucket = "amos-qwen-research-plane-637423327454-us-east-1",
   s3Region = "us-east-1",
   trainerImageUri = "637423327454.dkr.ecr.us-east-1.amazonaws.com/amos-qwen-research-plane/trainer@sha256:0325bac66f93443207f79636313174d6a1ec2904a2d4ea6492eea6f873d351f7",
-  holdoutsPerFamily = 6,
-  nHumaneval = 24,
-  nMbpp = 24,
-  nGsm8k = 24,
-  nMmlu = 28,
-  nIfeval = 24
+  holdoutsPerFamily = 10,
+  nHumaneval = 50,
+  nMbpp = 50,
+  nGsm8k = 25,
+  nMmlu = 30,
+  nIfeval = 25
 }) {
   assertSafeShellToken(runId, "runId");
   assertSafeShellToken(contractId, "contractId");

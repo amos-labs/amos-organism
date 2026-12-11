@@ -91,7 +91,7 @@ async function main() {
   const prodServingRegion = option("--prod-region", "us-east-1");
   const deployProdOnPromote =
     hasFlag("--deploy-prod-on-promote") || process.env.AMOS_DEPLOY_PROD_ON_PROMOTE === "1";
-  const maxRuntimeMinutes = Number(option("--max-runtime-minutes", "270"));
+  const maxRuntimeMinutes = Number(option("--max-runtime-minutes", "360"));
   const awsProfile = option("--aws-profile", process.env.AWS_PROFILE || "amos-benchmark");
   const awsEnv = { ...process.env, AWS_PROFILE: awsProfile };
 

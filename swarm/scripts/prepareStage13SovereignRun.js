@@ -140,7 +140,7 @@ async function main() {
   const outputUri = `s3://${bucket}/stage1/${runId}/runs/${contractId}`;
   const contractUri = `s3://${bucket}/stage1/${runId}/training-contracts/${contractId}.json`;
 
-  const sftLearningRate = Number(option("--sft-lr", "0.000035"));
+  const sftLearningRate = Number(option("--sft-lr", "0.000025"));
   const weightDecay = Number(option("--weight-decay", "0.01"));
   const dpoBeta = Number(option("--dpo-beta", "0.30"));
   const dpoAnchorWeight = Number(option("--dpo-anchor-weight", "0.50"));
