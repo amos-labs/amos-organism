@@ -612,6 +612,23 @@ async function evaluateSyncedResults({
       ? JSON.parse(await readFile(resolvedIncumbentBenchPath, "utf8"))
       : null;
 
+  let priorCanaryRollout = null;
+  let priorVerifiedSmokeProbes = null;
+  if (activeCanaryPath && existsSync(activeCanaryPath)) {
+    try {
+      const existingCanary = JSON.parse(await readFile(activeCanaryPath, "utf8"));
+      if (
+        existingCanary?.contractDigest === contract.digest &&
+        existingCanary?.prodRollout?.probeReceipt?.smokeProbes
+      ) {
+        priorCanaryRollout = existingCanary;
+        priorVerifiedSmokeProbes = existingCanary.prodRollout.probeReceipt.smokeProbes;
+      }
+    } catch {
+      priorCanaryRollout = null;
+    }
+  }
+
   const policy = createSovereignPromotionPolicy();
   const dpoReceipt = evaluateSovereignConsolidationGates({
     candidateModelId,
@@ -622,8 +639,12 @@ async function evaluateSyncedResults({
     explicitHoldoutRun,
     mainstreamBenchmarkReport,
     incumbentBenchmarkReport,
-    sealedComparison: sealedHoldoutRun?.comparison ?? null,
+    sealedComparison:
+      priorVerifiedSmokeProbes || !deployProdOnPromote
+        ? sealedHoldoutRun?.comparison ?? null
+        : null,
     replicatingSeedComparisons,
+    smokeProbes: priorVerifiedSmokeProbes,
     requireMeasuredSafetyCanary: true,
     missionComparison,
     canaryTelemetry,
@@ -683,10 +704,10 @@ async function evaluateSyncedResults({
     adapterModelId: candidateModelId
   }));
 
-  let ggufOutUri = null;
-  let ggufSha256 = null;
-  let prodRollout = null;
-  let hostCanaryReceipt = null;
+  let ggufOutUri = priorCanaryRollout?.ggufUri ?? null;
+  let ggufSha256 = priorCanaryRollout?.ggufSha256 ?? null;
+  let prodRollout = priorCanaryRollout?.prodRollout ?? null;
+  let hostCanaryReceipt = priorCanaryRollout?.hostCanaryReceipt ?? null;
   let hostPromotionReceipt = null;
   // Fail-closed: NEVER advance `active-incumbent.json` or mint a `promoted` host
   // receipt unless the full published safety, shadow, and canary requirements pass.
@@ -694,24 +715,37 @@ async function evaluateSyncedResults({
 
   if (receipt.eligibleForGgufPromotion && (exportGguf || deployProdOnPromote)) {
     ggufOutUri = `s3://${bucket}/stage1/${runId}/runs/${contractId}/adapter.gguf`;
-    execFileSync(
-      resolve(swarmRoot, "scripts/convertQwen4LoraToGguf.sh"),
-      [adapterUri, ggufOutUri],
-      { stdio: "inherit", env: awsEnv }
-    );
-    const shaLine = execFileSync(
-      "aws",
-      ["s3", "cp", `${ggufOutUri}.sha256`, "-", "--region", s3Region],
-      { encoding: "utf8", env: awsEnv }
-    ).trim();
-    ggufSha256 = shaLine.split(/\s+/)[0]?.toLowerCase() || null;
+    let existingShaLine = "";
+    try {
+      existingShaLine = execFileSync(
+        "aws",
+        ["s3", "cp", `${ggufOutUri}.sha256`, "-", "--region", s3Region],
+        { encoding: "utf8", env: awsEnv, stdio: ["ignore", "pipe", "ignore"] }
+      ).trim();
+    } catch {
+      existingShaLine = "";
+    }
+    if (!existingShaLine) {
+      execFileSync(
+        resolve(swarmRoot, "scripts/convertQwen4LoraToGguf.sh"),
+        [adapterUri, ggufOutUri],
+        { stdio: "inherit", env: awsEnv }
+      );
+      existingShaLine = execFileSync(
+        "aws",
+        ["s3", "cp", `${ggufOutUri}.sha256`, "-", "--region", s3Region],
+        { encoding: "utf8", env: awsEnv }
+      ).trim();
+    }
+    ggufSha256 = existingShaLine.split(/\s+/)[0]?.toLowerCase() || null;
     if (!ggufSha256 || !/^[0-9a-f]{64}$/.test(ggufSha256)) {
-      throw new Error(`Invalid GGUF SHA-256 returned from ${ggufOutUri}.sha256: ${shaLine}`);
+      throw new Error(`Invalid GGUF SHA-256 returned from ${ggufOutUri}.sha256: ${existingShaLine}`);
     }
   }
 
   if (receipt.eligibleForGgufPromotion && deployProdOnPromote) {
-    const rolloutScript = generateProdServingRolloutScript({
+    // Save audit copy without pre-signed URL credentials
+    const auditRolloutScript = generateProdServingRolloutScript({
       contractId: contract.id,
       candidateModelId,
       ggufS3Uri: ggufOutUri,
@@ -720,18 +754,36 @@ async function evaluateSyncedResults({
     });
     const rolloutScriptLocal = join(resultsDir, "prod-rollout.sh");
     const rolloutScriptS3 = `s3://${bucket}/stage1/${runId}/runs/${contractId}/prod-rollout.sh`;
-    await writeFile(rolloutScriptLocal, rolloutScript, { encoding: "utf8", mode: 0o755 });
+    await writeFile(rolloutScriptLocal, auditRolloutScript, { encoding: "utf8", mode: 0o755 });
     execFileSync(
       "aws",
       ["s3", "cp", rolloutScriptLocal, rolloutScriptS3, "--region", s3Region, "--only-show-errors"],
       { stdio: "inherit", env: awsEnv }
     );
 
+    // Mint a 10-minute least-privilege pre-signed HTTPS URL so the prod serving IAM role
+    // never needs broad s3:GetObject access on the research training bucket.
+    const ggufPresignedUrl = execFileSync(
+      "aws",
+      ["s3", "presign", ggufOutUri, "--expires-in", "600", "--region", s3Region],
+      { encoding: "utf8", env: awsEnv }
+    ).trim();
+    const liveRolloutScript = generateProdServingRolloutScript({
+      contractId: contract.id,
+      candidateModelId,
+      ggufS3Uri: ggufOutUri,
+      ggufPresignedUrl,
+      expectedGgufSha256: ggufSha256,
+      s3Region
+    });
+    const rolloutB64 = Buffer.from(liveRolloutScript, "utf8").toString("base64");
+
     const ssmParams = JSON.stringify({
       commands: [
         "#!/bin/bash",
         "set -euo pipefail",
-        `aws s3 cp ${rolloutScriptS3} /tmp/amos-prod-lora-rollout.sh --region ${s3Region} --only-show-errors`,
+        "trap 'rm -f /tmp/amos-prod-lora-rollout.sh' EXIT",
+        `printf '%s' '${rolloutB64}' | base64 -d > /tmp/amos-prod-lora-rollout.sh`,
         "chmod 0700 /tmp/amos-prod-lora-rollout.sh",
         "/tmp/amos-prod-lora-rollout.sh"
       ]
