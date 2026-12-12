@@ -152,6 +152,35 @@ async function main() {
     return;
   }
 
+  const assertDisposableGpuStopped = () => {
+    if (hasFlag("--allow-running-gpu")) return;
+    const currentState = execFileSync(
+      "aws",
+      [
+        "ec2",
+        "describe-instances",
+        "--region",
+        gpuRegion,
+        "--instance-ids",
+        gpuInstanceId,
+        "--query",
+        "Reservations[0].Instances[0].State.Name",
+        "--output",
+        "text"
+      ],
+      { encoding: "utf8", env: awsEnv }
+    ).trim();
+    if (currentState !== "stopped") {
+      throw new Error(
+        `Disposable trainer GPU ${gpuInstanceId} (${gpuRegion}) is currently '${currentState}' (in use by another workload); deferring consolidation without disturbing the running instance.`
+      );
+    }
+  };
+
+  if (!hasFlag("--dry-run")) {
+    assertDisposableGpuStopped();
+  }
+
   await mkdir(join(stateRoot, "training-contracts"), { recursive: true });
   await mkdir(join(stateRoot, "evals"), { recursive: true });
   await mkdir(resultsDir, { recursive: true });
@@ -325,6 +354,9 @@ async function main() {
     stdio: "inherit",
     env: awsEnv
   });
+
+  // Re-verify GPU is still stopped immediately before claiming it (closes dataset-prep TOCTOU window)
+  assertDisposableGpuStopped();
 
   // Boot disposable GPU, dispatch fail-closed E2E script, and enforce hard wall-clock stop safety
   try {
