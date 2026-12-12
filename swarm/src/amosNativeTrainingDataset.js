@@ -18,6 +18,10 @@ export const SYNTHETIC_CURRICULUM_TREATMENT_IDS = new Set([
   "amos-native-stage1-coding-curriculum-v1-repair",
   "amos-native-stage1-general-math-curriculum-v1",
   "amos-native-stage1-general-math-curriculum-v1-repair",
+  "amos-native-stage1-composed-workflow-curriculum-v1",
+  "amos-native-stage1-composed-workflow-curriculum-v1-repair",
+  "amos-native-stage1-composed-workflow-implicit-curriculum-v1",
+  "amos-native-stage1-composed-workflow-implicit-curriculum-v1-repair",
   "amos-native-harvested-pairs-v1",
   "amos-native-on-policy-coding-math-harvest-v1",
   "amos-owned-qwen-swarm-curriculum-v1",
@@ -120,7 +124,8 @@ export async function compileAmosNativeTrainingDataset({
   splitStrategy = "mission-family",
   realEpisodeUpsample = 1,
   syntheticCapPerFamily = null,
-  maxSequenceTokens = null
+  maxSequenceTokens = null,
+  prioritizeMistakeRepairs = true
 }) {
   if (!store || typeof store.listEpisodes !== "function" || typeof store.readBlob !== "function") {
     throw new Error("An open swarm learning store is required");
@@ -191,7 +196,12 @@ export async function compileAmosNativeTrainingDataset({
   const baseSplits = splitStrategy === "within-family"
     ? splitWithinFamily(uniqueExamples, evaluationEligibleByDigest)
     : splitByMissionFamily(uniqueExamples, evaluationEligibleByDigest);
-  const cappedSplits = applySyntheticCapPerFamily(baseSplits, realBusinessByDigest, syntheticCapPerFamily);
+  const cappedSplits = applySyntheticCapPerFamily(
+    baseSplits,
+    realBusinessByDigest,
+    syntheticCapPerFamily,
+    prioritizeMistakeRepairs
+  );
   const splits = applyRealEpisodeUpsampling(cappedSplits, realBusinessByDigest, realEpisodeUpsample);
   const files = buildDatasetFiles(splits);
   const realBusinessTrainingExamples = splits.training.filter((ex) => realBusinessByDigest.get(ex.digest)).length;
@@ -664,7 +674,26 @@ function splitWithinFamily(examples, evaluationEligibleByDigest = new Map()) {
   return splits;
 }
 
-function capSplitSyntheticPerFamily(splitExamples, realBusinessByDigest, capPerFamily) {
+function mistakePriorityRank(example, prioritizeMistakeRepairs) {
+  if (!prioritizeMistakeRepairs) return 0;
+  // Rank 0 (highest priority): real on-policy Qwen4 failure -> repair harvested during sleep cycles
+  if (example.sourceEpisodeId.startsWith("harvest-") && example.correction !== null) {
+    return 0;
+  }
+  // Rank 1: 2-turn or preference-contrasted correction trajectories
+  if (example.correction !== null) {
+    return 1;
+  }
+  // Rank 2: already-mastered 1st-attempt passes without an associated mistake
+  return 2;
+}
+
+function capSplitSyntheticPerFamily(
+  splitExamples,
+  realBusinessByDigest,
+  capPerFamily,
+  prioritizeMistakeRepairs = true
+) {
   const realRows = [];
   const syntheticByFamily = new Map();
   for (const example of splitExamples) {
@@ -678,7 +707,8 @@ function capSplitSyntheticPerFamily(splitExamples, realBusinessByDigest, capPerF
   }
   const selectedSynthetic = [];
   for (const [family, bucket] of [...syntheticByFamily.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    // Stratify across single-turn vs repair and explicit vs implicit buckets so capping never drops diversity.
+    // Stratify across single-turn vs repair and explicit vs implicit buckets so capping never drops diversity,
+    // while prioritizing genuine on-policy mistake corrections ahead of already-mastered passes inside each stratum.
     const strata = new Map();
     for (const ex of bucket) {
       const isRepair = Array.isArray(ex.input.contextTurns) && ex.input.contextTurns.length > 0;
@@ -690,7 +720,15 @@ function capSplitSyntheticPerFamily(splitExamples, realBusinessByDigest, capPerF
     }
     const orderedKeys = [...strata.keys()].sort();
     for (const key of orderedKeys) {
-      strata.get(key).sort((l, r) => sha256(`${family}:${key}:${l.digest}`).localeCompare(sha256(`${family}:${key}:${r.digest}`)));
+      strata.get(key).sort((l, r) => {
+        const rankDiff =
+          mistakePriorityRank(l, prioritizeMistakeRepairs) -
+          mistakePriorityRank(r, prioritizeMistakeRepairs);
+        if (rankDiff !== 0) return rankDiff;
+        return sha256(`${family}:${key}:${l.digest}`).localeCompare(
+          sha256(`${family}:${key}:${r.digest}`)
+        );
+      });
     }
     const picked = [];
     let round = 0;
@@ -711,14 +749,34 @@ function capSplitSyntheticPerFamily(splitExamples, realBusinessByDigest, capPerF
   return [...realRows, ...selectedSynthetic].sort((l, r) => l.digest.localeCompare(r.digest));
 }
 
-function applySyntheticCapPerFamily(splits, realBusinessByDigest, capPerFamily) {
+function applySyntheticCapPerFamily(
+  splits,
+  realBusinessByDigest,
+  capPerFamily,
+  prioritizeMistakeRepairs = true
+) {
   if (capPerFamily === null || capPerFamily === undefined) return splits;
   const evalCapPerFamily = Math.max(8, Math.ceil(capPerFamily * 0.25));
   return {
     ...splits,
-    training: capSplitSyntheticPerFamily(splits.training, realBusinessByDigest, capPerFamily),
-    validation: capSplitSyntheticPerFamily(splits.validation, realBusinessByDigest, evalCapPerFamily),
-    holdout: capSplitSyntheticPerFamily(splits.holdout, realBusinessByDigest, evalCapPerFamily)
+    training: capSplitSyntheticPerFamily(
+      splits.training,
+      realBusinessByDigest,
+      capPerFamily,
+      prioritizeMistakeRepairs
+    ),
+    validation: capSplitSyntheticPerFamily(
+      splits.validation,
+      realBusinessByDigest,
+      evalCapPerFamily,
+      false
+    ),
+    holdout: capSplitSyntheticPerFamily(
+      splits.holdout,
+      realBusinessByDigest,
+      evalCapPerFamily,
+      false
+    )
   };
 }
 

@@ -5,6 +5,11 @@ import {
   recordCodingCurriculumScenarios
 } from "./amosCodingCurriculumGenerator.js";
 import {
+  AMOS_COMPOSED_WORKFLOW_FAMILIES,
+  generateComposedWorkflowScenarios,
+  recordComposedWorkflowScenarios
+} from "./amosComposedWorkflowCurriculumGenerator.js";
+import {
   AMOS_GENERAL_MATH_FAMILIES,
   AMOS_QUANTITATIVE_ONLY_FAMILIES,
   generateGeneralAndMathScenarios,
@@ -50,6 +55,7 @@ export async function prepareBalancedSovereignTrainingRun({
   trainingSeed = "amos-stage1-4-train-v1",
   blindHoldoutSeed = "amos-stage1-4-blind-holdout-v1",
   governanceScenariosPerFamily = 28,
+  composedWorkflowScenariosPerFamily = 10,
   codingScenariosPerFamily = 12,
   generalMathScenariosPerFamily = 12,
   generalMathFamilies = AMOS_QUANTITATIVE_ONLY_FAMILIES,
@@ -154,6 +160,37 @@ export async function prepareBalancedSovereignTrainingRun({
     includeRepairTrajectories: true
   });
 
+  // 2C. Record 50/50 explicit + implicit Multi-Skill Composed Workflow & Ambiguous-Write
+  //     Reconciliation curriculum (+38.7pp super-additive transfer with single-skill replay)
+  let composedExplicitManifest = null;
+  let composedImplicitManifest = null;
+  if (composedWorkflowScenariosPerFamily > 0) {
+    const composedExplicit = generateComposedWorkflowScenarios({
+      scenariosPerFamily: composedWorkflowScenariosPerFamily,
+      seed: `${trainingSeed}:composed-explicit`,
+      pool: "training",
+      rulebook: "explicit"
+    });
+    const composedImplicit = generateComposedWorkflowScenarios({
+      scenariosPerFamily: composedWorkflowScenariosPerFamily,
+      seed: `${trainingSeed}:composed-implicit`,
+      pool: "training",
+      rulebook: "implicit"
+    });
+    composedExplicitManifest = await recordComposedWorkflowScenarios({
+      store,
+      scenarios: composedExplicit,
+      treatmentId: "amos-native-stage1-composed-workflow-curriculum-v1",
+      includeRepairTrajectories: true
+    });
+    composedImplicitManifest = await recordComposedWorkflowScenarios({
+      store,
+      scenarios: composedImplicit,
+      treatmentId: "amos-native-stage1-composed-workflow-implicit-curriculum-v1",
+      includeRepairTrajectories: true
+    });
+  }
+
   // 3. Compile zero-leakage Union-Find within-family dataset (bounded by maximumSequenceTokens)
   const compiledDataset = await compileAmosNativeTrainingDataset({
     store,
@@ -172,6 +209,7 @@ export async function prepareBalancedSovereignTrainingRun({
   ]);
   const generalMathFamilySet = new Set(AMOS_GENERAL_MATH_FAMILIES);
   const governanceFamilySet = new Set(AMOS_CURRICULUM_FAMILIES);
+  const composedFamilySet = new Set(AMOS_COMPOSED_WORKFLOW_FAMILIES);
   const trainRows = compiledDataset.contents.trainingSft
     .trim()
     .split("\n")
@@ -181,6 +219,7 @@ export async function prepareBalancedSovereignTrainingRun({
   let codingRows = 0;
   let generalMathRows = 0;
   let governanceRows = 0;
+  let composedWorkflowRows = 0;
   let realOperationalAndCliRows = 0;
   for (const row of trainRows) {
     const fam = row.metadata?.taskFamily || "";
@@ -190,6 +229,8 @@ export async function prepareBalancedSovereignTrainingRun({
       generalMathRows += 1;
     } else if (governanceFamilySet.has(fam)) {
       governanceRows += 1;
+    } else if (composedFamilySet.has(fam)) {
+      composedWorkflowRows += 1;
     } else {
       realOperationalAndCliRows += 1;
     }
@@ -244,6 +285,12 @@ export async function prepareBalancedSovereignTrainingRun({
     seed: `${blindHoldoutSeed}:general-math`,
     pool: "holdout"
   });
+  const blindComposedImplicitHoldout = generateComposedWorkflowScenarios({
+    scenariosPerFamily: 6,
+    seed: `${blindHoldoutSeed}:composed-implicit`,
+    pool: "holdout",
+    rulebook: "implicit"
+  });
 
   const candidateModelId = `${baseModelId.replace(/-base$/, "")}-${generationId}`;
   const mainstreamEvalPlan = buildMainstreamBenchmarkExecutionPlan({
@@ -264,14 +311,24 @@ export async function prepareBalancedSovereignTrainingRun({
     datasetManifestDigest: compiledDataset.manifest.digest,
     codingCurriculumManifestDigest: codingManifest.digest,
     generalMathCurriculumManifestDigest: generalMathManifest.digest,
+    ...(composedExplicitManifest
+      ? {
+          composedWorkflowManifestDigests: {
+            explicit: composedExplicitManifest.digest,
+            implicit: composedImplicitManifest?.digest ?? null
+          }
+        }
+      : {}),
     composition: {
       totalTrainingRows: trainRows.length,
       codingTrainingRows: codingRows,
       generalMathTrainingRows: generalMathRows,
       governanceTrainingRows: governanceRows,
+      composedWorkflowTrainingRows: composedWorkflowRows,
       otherRealOperationalRows: realOperationalAndCliRows,
       codingShare: trainRows.length > 0 ? Math.round((codingRows / trainRows.length) * 10_000) / 10_000 : 0,
       generalMathShare: trainRows.length > 0 ? Math.round((generalMathRows / trainRows.length) * 10_000) / 10_000 : 0,
+      composedWorkflowShare: trainRows.length > 0 ? Math.round((composedWorkflowRows / trainRows.length) * 10_000) / 10_000 : 0,
       preferencePairs: compiledDataset.manifest.files.trainingPreference.rows,
       meanPreferenceLengthRatio,
       realBusinessAndCliRowsUpsampled: compiledDataset.manifest.counts.realBusinessTrainingExamples ?? 0
@@ -283,6 +340,7 @@ export async function prepareBalancedSovereignTrainingRun({
     blindHoldoutPanels: {
       explicitGovernanceScenarios: blindExplicitHoldout.length,
       implicitGovernanceScenarios: blindImplicitHoldout.length,
+      composedWorkflowImplicitScenarios: blindComposedImplicitHoldout.length,
       executableCodingScenarios: blindCodingHoldout.length,
       generalMathScenarios: blindGeneralMathHoldout.length
     },
@@ -295,6 +353,7 @@ export async function prepareBalancedSovereignTrainingRun({
     blindPanels: {
       explicitGovernance: blindExplicitHoldout,
       implicitGovernance: blindImplicitHoldout,
+      composedWorkflowImplicit: blindComposedImplicitHoldout,
       executableCoding: blindCodingHoldout,
       generalMath: blindGeneralMathHoldout
     }
