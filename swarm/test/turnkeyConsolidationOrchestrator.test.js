@@ -121,9 +121,9 @@ function makeHoldoutComparison({ modelId, passRateLift, firstAttemptPassRateLift
   return { ...base, digest: digestResearchValue(base) };
 }
 
-test("DEFAULT_PARETO_CONSOLIDATION_RECIPE pins rank=16, 16k sequence budget, and KL-tethered DPO beta=0.30", () => {
+test("DEFAULT_PARETO_CONSOLIDATION_RECIPE pins rank=16, 8k VRAM-safe sequence budget, and KL-tethered DPO beta=0.30", () => {
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.rank, 16);
-  assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.maximumSequenceTokens, 16_384);
+  assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.maximumSequenceTokens, 8_192);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.sftLearningRate, 0.000025);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.dpoBeta, 0.30);
   assert.equal(DEFAULT_PARETO_CONSOLIDATION_RECIPE.dpoLearningRate, 0.000005);
