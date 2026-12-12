@@ -382,6 +382,27 @@ test("generateProdServingRolloutScript enforces SHA-256 precheck, 3 live smoke p
       }),
     /lowercase 64-hex SHA-256/
   );
+
+  const presigned = generateProdServingRolloutScript({
+    contractId: "auto-qwen4-sovereign-20261212-r16-s20261214",
+    candidateModelId: "qwen4-35b-a3b-auto-r16",
+    ggufS3Uri: "s3://amos-qwen-research-plane-637423327454-us-east-1/stage1/auto/adapter.gguf",
+    ggufPresignedUrl: "https://amos-qwen-research-plane.s3.amazonaws.com/adapter.gguf?X-Amz-Expires=600&X-Amz-Signature=abc123",
+    expectedGgufSha256: sha
+  });
+  assert.match(presigned, /curl -fsSL 'https:\/\/amos-qwen-research-plane\.s3\.amazonaws\.com\/adapter\.gguf\?X-Amz-Expires=600&X-Amz-Signature=abc123'/);
+
+  assert.throws(
+    () =>
+      generateProdServingRolloutScript({
+        contractId: "c1",
+        candidateModelId: "m1",
+        ggufS3Uri: "s3://bucket/adapter.gguf",
+        ggufPresignedUrl: "https://evil.example/a'$(whoami)",
+        expectedGgufSha256: sha
+      }),
+    /safe https:\/\/ pre-signed URL/
+  );
 });
 
 test("stageIsolatedConsolidationStore carries real/on-policy episodes while dropping stale synthetic curriculum refs so new seeds never collide", async () => {
