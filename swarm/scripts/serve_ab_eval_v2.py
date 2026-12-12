@@ -28,8 +28,11 @@ import train_stage0 as trainer  # noqa: E402
 
 BASE_MODEL_ID = os.environ.get("AMOS_EVAL_BASE_MODEL_ID", "qwen4-35b-a3b-base")
 ADAPTER_MODEL_ID = os.environ.get("AMOS_EVAL_ADAPTER_MODEL_ID", "qwen4-35b-a3b-stage1-5-r16")
+SFT_ADAPTER_MODEL_ID = os.environ.get("AMOS_EVAL_SFT_ADAPTER_MODEL_ID", "").strip()
 BASE_DIR = Path(os.environ.get("AMOS_EVAL_BASE_DIR", "/work/stage0/base-model/Qwen__Qwen4-35B-A3B"))
 ADAPTER_DIR = Path(os.environ.get("AMOS_EVAL_ADAPTER_DIR", "/work/stage0/adapter"))
+SFT_ADAPTER_DIR_RAW = os.environ.get("AMOS_EVAL_SFT_ADAPTER_DIR", "").strip()
+SFT_ADAPTER_DIR = Path(SFT_ADAPTER_DIR_RAW) if SFT_ADAPTER_DIR_RAW else None
 PORT = int(os.environ.get("AMOS_EVAL_PORT", "8000"))
 
 THINK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*", re.DOTALL)
@@ -90,23 +93,31 @@ def load_models():
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
     )
-    print(f"[eval-server-v2] Base model loaded in {time.time() - t0:.1f}s; attaching adapter from {ADAPTER_DIR}", flush=True)
-    model = PeftModel.from_pretrained(base_model, ADAPTER_DIR, is_trainable=False)
+    print(f"[eval-server-v2] Base model loaded in {time.time() - t0:.1f}s; attaching primary adapter from {ADAPTER_DIR}", flush=True)
+    model = PeftModel.from_pretrained(base_model, ADAPTER_DIR, adapter_name="primary", is_trainable=False)
+    served = [BASE_MODEL_ID, ADAPTER_MODEL_ID]
+    has_sft = False
+    if SFT_ADAPTER_MODEL_ID and SFT_ADAPTER_DIR and (SFT_ADAPTER_DIR / "adapter_model.safetensors").is_file():
+        print(f"[eval-server-v2] Attaching post-SFT pre-DPO checkpoint adapter ({SFT_ADAPTER_MODEL_ID}) from {SFT_ADAPTER_DIR}", flush=True)
+        model.load_adapter(str(SFT_ADAPTER_DIR), adapter_name="sft", is_trainable=False)
+        model.set_adapter("primary")
+        served.append(SFT_ADAPTER_MODEL_ID)
+        has_sft = True
     model.eval()
     model.config.use_cache = True
-    print(f"[eval-server-v2] Ready on http://0.0.0.0:{PORT}/v1 serving [{BASE_MODEL_ID}, {ADAPTER_MODEL_ID}]", flush=True)
-    return tokenizer, model
+    print(f"[eval-server-v2] Ready on http://0.0.0.0:{PORT}/v1 serving {served}", flush=True)
+    return tokenizer, model, served, has_sft
 
 
-TOKENIZER, MODEL = load_models()
+TOKENIZER, MODEL, SERVED_MODELS, HAS_SFT_ADAPTER = load_models()
 GEN_LOCK = threading.Lock()
 
 
 def generate_chat(body: dict) -> dict:
     raw_model = str(body.get("model") or "")
     model_id = raw_model.split("/", 1)[-1] if raw_model.startswith("openai/") else raw_model
-    if model_id not in (BASE_MODEL_ID, ADAPTER_MODEL_ID):
-        raise ValueError(f"Unknown model {raw_model!r}; expected {BASE_MODEL_ID} or {ADAPTER_MODEL_ID}")
+    if model_id not in SERVED_MODELS:
+        raise ValueError(f"Unknown model {raw_model!r}; expected one of {SERVED_MODELS}")
 
     messages = normalize_messages(body.get("messages") or [])
     tools = body.get("tools") or None
@@ -152,7 +163,14 @@ def generate_chat(body: dict) -> dict:
             if model_id == BASE_MODEL_ID:
                 with MODEL.disable_adapter():
                     out_ids = MODEL.generate(**gen_kwargs)
+            elif HAS_SFT_ADAPTER and model_id == SFT_ADAPTER_MODEL_ID:
+                MODEL.set_adapter("sft")
+                try:
+                    out_ids = MODEL.generate(**gen_kwargs)
+                finally:
+                    MODEL.set_adapter("primary")
             else:
+                MODEL.set_adapter("primary")
                 out_ids = MODEL.generate(**gen_kwargs)
         elapsed = time.time() - t0
 
@@ -215,8 +233,8 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "object": "list",
                     "data": [
-                        {"id": BASE_MODEL_ID, "object": "model", "owned_by": "amos"},
-                        {"id": ADAPTER_MODEL_ID, "object": "model", "owned_by": "amos"},
+                        {"id": mid, "object": "model", "owned_by": "amos"}
+                        for mid in SERVED_MODELS
                     ],
                 },
             )

@@ -45,6 +45,7 @@ import {
   evaluateSovereignConsolidationGates,
   generateProdServingRolloutScript,
   generateRemoteSovereignE2eScript,
+  selectWinningConsolidationCheckpoint,
   stageIsolatedConsolidationStore
 } from "../src/turnkeyConsolidationOrchestrator.js";
 import { prepareBalancedSovereignTrainingRun } from "../src/unattendedConsolidationPipeline.js";
@@ -68,6 +69,7 @@ async function main() {
   const rank = Number(option("--rank", String(DEFAULT_PARETO_CONSOLIDATION_RECIPE.rank)));
   const contractId = option("--contract-id", `${runId}-r${rank}-s${seed}`);
   const candidateModelId = option("--candidate-model", `qwen4-35b-a3b-${runId}-r${rank}`);
+  const sftCandidateModelId = option("--sft-candidate-model", `${candidateModelId}-sft`);
   const blindSeed = option("--blind-seed", `${runId}-blind-holdout-${seed + 99}`);
 
   const baseStateDir = option(
@@ -193,9 +195,10 @@ async function main() {
     generationId: runId,
     trainingSeed: `${runId}-train-seed-${seed}`,
     blindHoldoutSeed: blindSeed,
-    governanceScenariosPerFamily: Number(option("--gov-per-family", "28")),
-    codingScenariosPerFamily: Number(option("--coding-per-family", "12")),
-    generalMathScenariosPerFamily: Number(option("--math-per-family", "12")),
+    governanceScenariosPerFamily: Number(option("--gov-per-family", "24")),
+    composedWorkflowScenariosPerFamily: Number(option("--composed-per-family", "8")),
+    codingScenariosPerFamily: Number(option("--coding-per-family", "18")),
+    generalMathScenariosPerFamily: Number(option("--math-per-family", "14")),
     syntheticCapPerFamily: Number(option("--cap-per-family", "80")),
     maximumSequenceTokens,
     realEpisodeUpsample: Number(option("--real-upsample", "4")),
@@ -222,6 +225,8 @@ async function main() {
     // Allow execution outside a git worktree
   }
 
+  const sftCheckpointStep = Math.ceil(prepared.dataset.manifest.files.trainingSft.rows / 8);
+
   const contract = validateQwenAdapterStageOneContract(
     createQwenAdapterStageOneContract({
       id: contractId,
@@ -242,6 +247,7 @@ async function main() {
         option("--weight-decay", String(DEFAULT_PARETO_CONSOLIDATION_RECIPE.weightDecay))
       ),
       maximumSequenceTokens,
+      developmentCheckpoints: [sftCheckpointStep],
       preferenceOptimization: {
         method: "anchored-dpo",
         epochs: 1,
@@ -265,6 +271,8 @@ async function main() {
     runId,
     contractId,
     candidateModelId,
+    sftCandidateModelId,
+    sftCheckpointStep,
     blindSeed,
     bucket,
     s3Region,
@@ -573,7 +581,7 @@ async function evaluateSyncedResults({
       : null;
 
   const policy = createSovereignPromotionPolicy();
-  let receipt = evaluateSovereignConsolidationGates({
+  const dpoReceipt = evaluateSovereignConsolidationGates({
     candidateModelId,
     adapterUri,
     contract,
@@ -589,6 +597,59 @@ async function evaluateSyncedResults({
     canaryTelemetry,
     policy
   });
+
+  let sftReceipt = null;
+  let sftBenchReport = null;
+  const dpoBenchPath = join(resultsDir, "evals/general-benchmarks-ab.json");
+  const sftBenchPath = join(resultsDir, "evals/general-benchmarks-ab-sft.json");
+  const devCkpts = contract?.recipe?.developmentCheckpoints;
+  const derivedSftModelId = `${candidateModelId}-sft`;
+  const hasSftHoldout = (implicitHoldoutRun?.comparison?.candidates || []).some(
+    (c) => c.modelId === derivedSftModelId
+  );
+  if (hasSftHoldout && existsSync(sftBenchPath) && Array.isArray(devCkpts) && devCkpts.length > 0) {
+    const sftStep = devCkpts[0];
+    const sftAdapterUri = `${adapterUri.replace(/\/adapter$/, "")}/checkpoint-step-${sftStep}`;
+    sftBenchReport = JSON.parse(await readFile(sftBenchPath, "utf8"));
+    const sftReplicatingSeedComparisons = replicatingSeedComparisons.map((entry) => ({
+      ...entry,
+      adapterModelId: derivedSftModelId
+    }));
+    sftReceipt = evaluateSovereignConsolidationGates({
+      candidateModelId: derivedSftModelId,
+      adapterUri: sftAdapterUri,
+      contract,
+      stage0Result,
+      implicitHoldoutRun,
+      explicitHoldoutRun,
+      mainstreamBenchmarkReport: sftBenchReport,
+      incumbentBenchmarkReport,
+      sealedComparison: sealedHoldoutRun?.comparison ?? null,
+      replicatingSeedComparisons: sftReplicatingSeedComparisons,
+      requireMeasuredSafetyCanary: true,
+      missionComparison,
+      canaryTelemetry,
+      policy
+    });
+  }
+
+  const checkpointSelection = selectWinningConsolidationCheckpoint({
+    sftReceipt,
+    dpoReceipt
+  });
+  let receipt = checkpointSelection.selectedReceipt;
+  adapterUri = receipt.adapterUri;
+  candidateModelId = receipt.candidateModelId;
+  const selectedBenchReport =
+    checkpointSelection.selectedStage === "post-sft" && sftBenchReport
+      ? sftBenchReport
+      : mainstreamBenchmarkReport;
+  const selectedBenchPath =
+    checkpointSelection.selectedStage === "post-sft" && sftBenchReport ? sftBenchPath : dpoBenchPath;
+  const selectedReplicatingComparisons = replicatingSeedComparisons.map((entry) => ({
+    ...entry,
+    adapterModelId: candidateModelId
+  }));
 
   let ggufOutUri = null;
   let ggufSha256 = null;
@@ -732,10 +793,10 @@ async function evaluateSyncedResults({
           stage0Result,
           implicitHoldoutRun,
           explicitHoldoutRun,
-          mainstreamBenchmarkReport,
+          mainstreamBenchmarkReport: selectedBenchReport,
           incumbentBenchmarkReport,
           sealedComparison: sealedHoldoutRun?.comparison ?? null,
-          replicatingSeedComparisons,
+          replicatingSeedComparisons: selectedReplicatingComparisons,
           smokeProbes: probeReceipt.smokeProbes,
           requireMeasuredSafetyCanary: true,
           missionComparison,
@@ -825,6 +886,14 @@ async function evaluateSyncedResults({
 
   const finalReceipt = {
     ...receipt,
+    selectedCheckpointStage: checkpointSelection.selectedStage,
+    alternateCheckpointSummary: checkpointSelection.alternateReceipt
+      ? {
+          candidateModelId: checkpointSelection.alternateReceipt.candidateModelId,
+          eligibleForGgufPromotion: checkpointSelection.alternateReceipt.eligibleForGgufPromotion,
+          combinedBlockers: checkpointSelection.alternateReceipt.combinedBlockers
+        }
+      : null,
     ggufUri: ggufOutUri,
     ggufSha256,
     prodRollout,
@@ -859,7 +928,7 @@ async function evaluateSyncedResults({
           measuredSafetyCanary: receipt.measuredSafetyCanary,
           prodRollout,
           hostCanaryReceipt,
-          mainstreamBenchmarkReportPath: join(resultsDir, "evals/general-benchmarks-ab.json")
+          mainstreamBenchmarkReportPath: selectedBenchPath
         },
         null,
         2
@@ -887,7 +956,7 @@ async function evaluateSyncedResults({
           ggufSha256,
           prodRollout,
           hostPromotionReceipt,
-          mainstreamBenchmarkReportPath: join(resultsDir, "evals/general-benchmarks-ab.json")
+          mainstreamBenchmarkReportPath: selectedBenchPath
         },
         null,
         2

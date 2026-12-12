@@ -203,7 +203,8 @@ export function createQwenAdapterStageOneContract({
   weightDecay = 0,
   maximumSequenceTokens = 4096,
   initialization = { mode: "fresh" },
-  preferenceOptimization = null
+  preferenceOptimization = null,
+  developmentCheckpoints = null
 }) {
   const normalizedPlan = validatePlan(plan);
   const stageOne = normalizedPlan.trainingLadder.find(({ stage }) => stage === 1);
@@ -217,6 +218,22 @@ export function createQwenAdapterStageOneContract({
   const normalizedCheckpoint = validateCheckpoint(checkpoint, normalizedPlan);
   const normalizedInitialization = validateStageOneInitialization(initialization, { rank });
   const normalizedPreference = normalizePreferenceOptimization(preferenceOptimization, normalizedDataset);
+  const optimizationBlock = {
+    epochs: integer(epochs, "epochs", 1, 20),
+    microBatchSize: 1,
+    gradientAccumulationSteps: 8,
+    learningRate: positiveNumber(learningRate, "learningRate", 1e-6, 1e-3),
+    weightDecay: boundedNumber(weightDecay, "weightDecay", 0, 0.2),
+    maximumSequenceTokens: integer(maximumSequenceTokens, "maximumSequenceTokens", 512, 32_768),
+    gradientCheckpointing: true,
+    loss: "assistant-tokens-only",
+    evaluateValidationEveryEpoch: true
+  };
+  const normalizedDevCheckpoints = normalizeDevelopmentCheckpoints(
+    developmentCheckpoints,
+    optimizationBlock,
+    normalizedDataset.files.trainingSft.rows
+  );
   const trainingSeed = integer(seed, "seed", 0, 2 ** 31 - 1);
   const contractBase = {
     schema: QWEN_ADAPTER_TRAINING_CONTRACT_SCHEMA,
@@ -261,17 +278,8 @@ export function createQwenAdapterStageOneContract({
         bias: "none",
         targetModules: adapterTargetModules(normalizedCheckpoint.architecture)
       },
-      optimization: {
-        epochs: integer(epochs, "epochs", 1, 20),
-        microBatchSize: 1,
-        gradientAccumulationSteps: 8,
-        learningRate: positiveNumber(learningRate, "learningRate", 1e-6, 1e-3),
-        weightDecay: boundedNumber(weightDecay, "weightDecay", 0, 0.2),
-        maximumSequenceTokens: integer(maximumSequenceTokens, "maximumSequenceTokens", 512, 32_768),
-        gradientCheckpointing: true,
-        loss: "assistant-tokens-only",
-        evaluateValidationEveryEpoch: true
-      },
+      optimization: optimizationBlock,
+      ...(normalizedDevCheckpoints ? { developmentCheckpoints: normalizedDevCheckpoints } : {}),
       ...(normalizedPreference ? { preferenceOptimization: normalizedPreference } : {})
     },
     selection: {
@@ -323,6 +331,31 @@ function assertSupportedModelClass(contract) {
   if (contract.base?.architecture && contract.base.architecture !== modelClass) {
     throw new Error(`recipe.modelClass ${modelClass} does not match base.architecture ${contract.base.architecture}`);
   }
+}
+
+export function normalizeDevelopmentCheckpoints(targets, optimization, trainingRows) {
+  if (targets === null || targets === undefined) return null;
+  if (!Array.isArray(targets) || targets.length === 0) {
+    throw new Error("developmentCheckpoints, when present, must be a non-empty array of optimizer-update counts");
+  }
+  const batches = Math.ceil(trainingRows / optimization.microBatchSize);
+  const perEpoch = Math.ceil(batches / optimization.gradientAccumulationSteps);
+  const total = perEpoch * optimization.epochs;
+  const boundaries = new Set(Array.from({ length: optimization.epochs }, (_, idx) => perEpoch * (idx + 1)));
+  const out = [];
+  let previous = 0;
+  for (const target of targets) {
+    const step = integer(target, "developmentCheckpoints[]", 1, total);
+    if (step <= previous) {
+      throw new Error("developmentCheckpoints must be strictly increasing and unique");
+    }
+    if (!boundaries.has(step)) {
+      throw new Error(`development checkpoint ${step} does not land on an epoch boundary (per-epoch updates ${perEpoch})`);
+    }
+    out.push(step);
+    previous = step;
+  }
+  return out;
 }
 
 export function normalizePreferenceOptimization(input, normalizedDataset = null) {
@@ -381,6 +414,13 @@ export function validateQwenAdapterStageOneContract(input) {
   assertSupportedModelClass(contract);
   if (contract.recipe?.optimization?.loss !== "assistant-tokens-only") {
     throw new Error("stage-one training must mask every non-assistant target token");
+  }
+  if (contract.recipe?.developmentCheckpoints !== undefined) {
+    normalizeDevelopmentCheckpoints(
+      contract.recipe.developmentCheckpoints,
+      contract.recipe.optimization,
+      contract.dataset?.trainingFile?.rows
+    );
   }
   if (contract.recipe?.preferenceOptimization !== undefined) {
     normalizePreferenceOptimization(contract.recipe.preferenceOptimization);
