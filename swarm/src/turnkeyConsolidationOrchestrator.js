@@ -40,7 +40,7 @@ export const DEFAULT_PARETO_CONSOLIDATION_RECIPE = Object.freeze({
   epochs: 1,
   sftLearningRate: 0.000025,
   weightDecay: 0.01,
-  maximumSequenceTokens: 16_384,
+  maximumSequenceTokens: 8_192,
   dpoBeta: 0.30,
   dpoAnchorWeight: 0.50,
   dpoLearningRate: 0.000005,

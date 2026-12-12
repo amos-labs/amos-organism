@@ -278,24 +278,25 @@ test("lastStandingOrderErrors enforces errorCooldownHours backoff on errored nov
         {
           item: { orderId: "cloud-consolidation" },
           status: "errored",
-          startedAt: "2026-12-11T21:00:00.000Z"
+          startedAt: "2026-12-11T21:00:00.000Z",
+          durationMilliseconds: 40 * 60_000 // finished at 21:40Z
         }
       ]
     }
   ];
 
-  // 10 minutes after error -> deferred by error cooldown
+  // 10 minutes after error finished (21:50Z) -> deferred by error cooldown until 22:10Z
   const blocked = sleepWorkFromStandingOrders(orders, {
-    now: new Date("2026-12-11T21:10:00.000Z"),
+    now: new Date("2026-12-11T21:50:00.000Z"),
     lastRunAt: lastStandingOrderRuns(erroredLedger),
     lastErrorAt: lastStandingOrderErrors(erroredLedger)
   });
   assert.equal(blocked.items.length, 0);
-  assert.match(blocked.deferred[0].reason, /^error cooldown until 2026-12-11T21:30:00\.000Z$/);
+  assert.match(blocked.deferred[0].reason, /^error cooldown until 2026-12-11T22:10:00\.000Z$/);
 
-  // 31 minutes after error -> cooldown elapsed, retry allowed
+  // 31 minutes after error finished (22:11Z) -> cooldown elapsed, retry allowed
   const due = sleepWorkFromStandingOrders(orders, {
-    now: new Date("2026-12-11T21:31:00.000Z"),
+    now: new Date("2026-12-11T22:11:00.000Z"),
     lastRunAt: lastStandingOrderRuns(erroredLedger),
     lastErrorAt: lastStandingOrderErrors(erroredLedger)
   });

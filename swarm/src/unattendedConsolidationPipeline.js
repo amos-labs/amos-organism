@@ -54,7 +54,7 @@ export async function prepareBalancedSovereignTrainingRun({
   generalMathScenariosPerFamily = 12,
   generalMathFamilies = AMOS_QUANTITATIVE_ONLY_FAMILIES,
   syntheticCapPerFamily = 80,
-  maximumSequenceTokens = 16_384,
+  maximumSequenceTokens = 8_192,
   maxMeanPreferenceLengthRatio = 1.15,
   realEpisodeUpsample = 4,
   consentedTenantIds = [],

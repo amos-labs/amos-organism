@@ -298,10 +298,16 @@ export function lastStandingOrderErrors(records) {
     for (const task of record.tasks || []) {
       const orderId = task.item?.orderId;
       if (!orderId || task.status !== "errored") continue;
+      const startMs = Date.parse(task.startedAt);
+      const durMs = Number(task.durationMilliseconds ?? 0);
+      const effectiveErrorIso =
+        Number.isFinite(startMs) && Number.isFinite(durMs) && durMs > 0
+          ? new Date(startMs + durMs).toISOString()
+          : task.startedAt;
       const succeededAt = lastSuccess.get(orderId);
-      if (succeededAt && succeededAt >= task.startedAt) continue;
+      if (succeededAt && succeededAt >= effectiveErrorIso) continue;
       const previous = lastError.get(orderId);
-      if (!previous || task.startedAt > previous) lastError.set(orderId, task.startedAt);
+      if (!previous || effectiveErrorIso > previous) lastError.set(orderId, effectiveErrorIso);
     }
   }
   return lastError;
